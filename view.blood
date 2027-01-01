@@ -1,0 +1,216 @@
+/// The zoom camera and the one-row colour strip it paints. Pure code: no window, no files.
+namespace genome.view
+
+/// The closest zoom: one letter is this many pixels wide.
+pub const MAX_PX_PER_LETTER: f64 = 24.0
+
+/// From this many letters per pixel outwards a column shows only the G+C ramp.
+const RAMP_PER_PX: f64 = 32.0
+
+/// Slack for rounding when a column edge lands on a letter boundary. Positions up to 2^28 are
+/// spaced about 3e-8 apart, so this is well above the error and far below one letter.
+pub const EDGE_SLACK: f64 = 0.000001
+
+/// The colour of columns past the end of the sequence.
+const BACKGROUND: u32 = 0x101218
+
+/// The colour of letters nobody has read yet: darker than anything the G+C ramp can show.
+pub const UNKNOWN_RGB: u32 = 0x3c4049
+
+/// What the window shows: `start` is the letter position at the left edge, `per_px` the letters
+/// per pixel. Both are fractional so zooming stays smooth.
+@derive(Copy, Eq, Show)
+pub struct Camera { pub start: f64, pub per_px: f64 }
+
+/// Holds `per_px` between the closest zoom and the fit value, and `start` inside the sequence.
+/// The closest zoom wins when the sequence is too short to fill the window.
+fn clamped(start: f64, per_px: f64, len: u64, width: u64) -> genome.view.Camera {
+    let total = len.to_f64()
+    let pixels = std.num.max(width, 1).to_f64()
+    let closest = 1.0 / MAX_PX_PER_LETTER
+    let pp = std.f64.max(std.f64.min(per_px, total / pixels), closest)
+    let last = std.f64.max(total - pixels * pp, 0.0)
+    // Written so that a NaN `start` also lands on 0.
+    let left = if start > 0.0 { std.f64.min(start, last) } else { 0.0 }
+    Camera { start: left, per_px: pp }
+}
+
+/// The whole sequence across `width` pixels.
+pub fn Camera.fit(len: u64, width: u64) -> genome.view.Camera {
+    clamped(0.0, std.f64.INFINITY, len, width)
+}
+
+/// The letter position under pixel `x`.
+pub fn Camera.at(c: genome.view.Camera, x: f64) -> f64 { c.start + x * c.per_px }
+
+/// Multiplies `per_px` by `factor`, keeping the letter under pixel `x` in place, then clamps.
+pub fn Camera.zoom(c: genome.view.Camera, x: f64, factor: f64, len: u64, width: u64) -> genome.view.Camera {
+    if !std.f64.is_finite(factor) || factor <= 0.0 || !std.f64.is_finite(x) { return c }
+    let anchor = c.at(x)
+    let pp = clamped(0.0, c.per_px * factor, len, width).per_px
+    clamped(anchor - x * pp, pp, len, width)
+}
+
+/// Moves the content right by `dx` pixels (a drag), then clamps to the sequence.
+pub fn Camera.pan(c: genome.view.Camera, dx: f64, len: u64, width: u64) -> genome.view.Camera {
+    if !std.f64.is_finite(dx) { return c }
+    clamped(c.start - dx * c.per_px, c.per_px, len, width)
+}
+
+/// How sharply a flight zooms out on its way; 1.42 looks natural to most people.
+const RHO: f64 = 1.42
+
+/// A smooth path between two views of the same window: out, across and in again (van Wijk and Nuij,
+/// "Smooth and efficient zooming and panning", 2003). Lengths are in letters.
+@derive(Copy)
+pub struct Flight { pub to: genome.view.Camera, from: genome.view.Camera, pixels: f64, pub share: f64 = 0.0 }
+
+pub fn Flight.new(from: genome.view.Camera, to: genome.view.Camera, width: u64) -> genome.view.Flight {
+    Flight { to, from, pixels: std.num.max(width, 1).to_f64() }
+}
+
+/// The view at `t`, from 0 to 1.
+pub fn Flight.at(f: genome.view.Flight, t: f64) -> genome.view.Camera {
+    if t >= 1.0 { return f.to }
+    if !(t > 0.0) { return f.from }
+    let w0 = f.from.per_px * f.pixels
+    let w1 = f.to.per_px * f.pixels
+    let u0 = f.from.start + w0 / 2.0
+    let far = f.to.start + w1 / 2.0 - u0
+    let du = far.abs()
+    let (along, w) = if du < 0.001 * std.f64.min(w0, w1) {
+        (du * t, w0 * std.f64.pow(w1 / w0, t))
+    } else {
+        let r2 = RHO * RHO
+        let b0 = (w1 * w1 - w0 * w0 + r2 * r2 * du * du) / (2.0 * w0 * r2 * du)
+        let b1 = (w1 * w1 - w0 * w0 - r2 * r2 * du * du) / (2.0 * w1 * r2 * du)
+        let r0 = 0.0 - asinh(b0)
+        let length = (0.0 - asinh(b1)) - r0
+        let cosh0 = std.f64.sqrt(b0 * b0 + 1.0)
+        let r = r0 + length * t
+        (w0 / r2 * (cosh0 * std.f64.tanh(r) + b0), w0 * cosh0 / std.f64.cosh(r))
+    }
+    let centre = if far < 0.0 { u0 - along } else { u0 + along }
+    Camera { start: centre - w / 2.0, per_px: w / f.pixels }
+}
+
+fn asinh(x: f64) -> f64 {
+    let size = std.f64.ln(x.abs() + std.f64.sqrt(x * x + 1.0))
+    if x < 0.0 { 0.0 - size } else { size }
+}
+
+/// A view with letters `first..end` in the middle: at reading size, or as large as fits.
+pub fn Camera.around(first: u64, end: u64, len: u64, width: u64) -> genome.view.Camera {
+    let pixels = std.num.max(width, 1).to_f64()
+    let pp = std.f64.max(1.0 / 20.0, (end - first).to_f64() * 1.25 / pixels)
+    let middle = (first.to_f64() + end.to_f64()) / 2.0
+    clamped(middle - pixels * pp / 2.0, pp, len, width)
+}
+
+/// The letter holding position `pos`, or `len` when `pos` is past the end.
+fn letter_at(pos: f64, len: u64) -> u64 {
+    if pos >= len.to_f64() { return len }
+    if pos > 0.0 { std.f64.to_u64(pos) } else { 0 }
+}
+
+/// The letters `from..to` that pixel column `x` covers: at least one inside the sequence, and
+/// empty past its end.
+pub fn Camera.column(c: genome.view.Camera, x: u64, len: u64) -> (u64, u64) {
+    let left = x.to_f64()
+    if c.per_px >= 1.0 {
+        // Both edges come from the same formula, so column `x + 1` starts where `x` ends.
+        let from = letter_at(c.at(left) + EDGE_SLACK, len)
+        let to = letter_at(c.at(left + 1.0) + EDGE_SLACK, len)
+        (from, to)
+    } else {
+        let from = letter_at(c.at(left + 0.5), len)
+        (from, std.num.min(from + 1, len))
+    }
+}
+
+/// `a` moved the share `t` of the way to `b`, channel by channel.
+fn mix(a: u32, b: u32, t: f64) -> u32 {
+    let r = mix_channel(a >> 16, b >> 16, t)
+    let g = mix_channel((a >> 8) & 255, (b >> 8) & 255, t)
+    let bl = mix_channel(a & 255, b & 255, t)
+    (r << 16) | (g << 8) | bl
+}
+
+fn mix_channel(a: u32, b: u32, t: f64) -> u32 {
+    std.f64.to_u32(std.f64.round(std.f64.lerp(a.to_f64(), b.to_f64(), t)))
+}
+
+/// The colour for a G+C share: deep blue up to 0.30, light grey at 0.50, orange from 0.70.
+fn ramp(share: f64) -> u32 {
+    let low: u32 = 0x1f4bb4
+    let middle: u32 = 0xd2d2cd
+    let high: u32 = 0xf08c1e
+    if share < 0.5 {
+        mix(low, middle, std.f64.max((share - 0.3) / 0.2, 0.0))
+    } else {
+        mix(middle, high, std.f64.min((share - 0.5) / 0.2, 1.0))
+    }
+}
+
+/// The average letter colour of `from..to`, which holds `n` known letters, at least one.
+fn average_rgb(d: genome.seq.Dna, from: u64, to: u64, n: u64) -> u32 {
+    let gaps = n < to - from
+    let r: u64 = 0
+    let g: u64 = 0
+    let b: u64 = 0
+    for i in from..to {
+        if gaps && d.is_unknown(i) { continue }
+        let rgb = letter_rgb(d.code(i)).to_u64()
+        r += rgb >> 16
+        g += (rgb >> 8) & 255
+        b += rgb & 255
+    }
+    let half = n / 2
+    ((((r + half) / n) << 16) | (((g + half) / n) << 8) | ((b + half) / n)).to_u32()
+}
+
+/// Paints `width` RGBA8 pixels into `rgba`, one per column. A column's colour comes from its known
+/// letters and fades towards `UNKNOWN_RGB` by the share of unknown ones.
+pub fn paint(d: genome.seq.Dna, s: genome.seq.Summary, c: genome.view.Camera, width: u64, mut rgba: [u8]) {
+    // 0 at one letter per pixel, 1 at `RAMP_PER_PX`, easing in and out on a log scale of zoom.
+    let blend = if c.per_px <= 1.0 {
+        0.0
+    } else {
+        std.f64.smoothstep(0.0, std.f64.log2(RAMP_PER_PX), std.f64.log2(c.per_px))
+    }
+    for x in 0..std.num.min(width, rgba.len() / 4) {
+        let (from, to) = c.column(x, d.len)
+        let unknown = d.unknown_in(from, to)
+        let rgb = if from >= to {
+            BACKGROUND
+        } else if unknown == to - from {
+            UNKNOWN_RGB
+        } else if c.per_px <= 1.0 {
+            letter_rgb(d.code(from))
+        } else {
+            let known = to - from - unknown
+            let share = s.gc(d, from, to).to_f64() / known.to_f64()
+            let colour = if c.per_px >= RAMP_PER_PX {
+                ramp(share)
+            } else {
+                mix(average_rgb(d, from, to, known), ramp(share), blend)
+            }
+            if unknown == 0 { colour } else { mix(colour, UNKNOWN_RGB, unknown.to_f64() / (to - from).to_f64()) }
+        }
+        rgba[x * 4] = (rgb >> 16).to_u8()
+        rgba[x * 4 + 1] = ((rgb >> 8) & 255).to_u8()
+        rgba[x * 4 + 2] = (rgb & 255).to_u8()
+        rgba[x * 4 + 3] = 255
+    }
+}
+
+/// The colour of a 2-bit letter code, as `0xRRGGBB`.
+pub fn letter_rgb(code: u8) -> u32 {
+    // Okabe-Ito colours, chosen to stay apart under the common kinds of colour blindness.
+    match code {
+        0 => 0x009e73
+        1 => 0x56b4e9
+        2 => 0xf0e442
+        _ => 0xd55e00
+    }
+}

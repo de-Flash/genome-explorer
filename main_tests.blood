@@ -1,0 +1,250 @@
+namespace genome
+
+test "commas groups digits in threes" {
+    assert commas(0) == "0"
+    assert commas(999) == "999"
+    assert commas(1000) == "1,000"
+    assert commas(4641652) == "4,641,652"
+    assert commas(250_000_000) == "250,000,000"
+}
+
+test "nice_step is the next 1, 2 or 5" {
+    assert nice_step(0.01) == 1
+    assert nice_step(1.5) == 2
+    assert nice_step(3.0) == 5
+    assert nice_step(5.1) == 10
+    assert nice_step(314_000.0) == 500_000
+}
+
+test "gliding reaches the target zoom and then stops" {
+    let s = sample(2.0)?
+    let under = s.cam.at(960.0)
+    let steps: u64 = 0
+    while s.glide(7_000_000) && steps < 1000 { steps += 1 }
+    assert steps > 10 && steps < 400
+    assert (s.cam.per_px - 2.0).abs() < 0.01
+    assert ((s.cam.at(960.0) - under) / s.cam.per_px).abs() < 1.0
+}
+
+fn sample(target: f64) -> State fails { genome.clinvar.BadRecord } { with_book(target, [])? }
+
+fn with_book(target: f64, rows: Vec<str>) -> State fails { genome.clinvar.BadRecord } {
+    let mutations = book(rows)?
+    let dna = genome.seq.synthetic(1_000_000, 1)
+    let sums = genome.seq.Summary.build(dna)
+    let cam = genome.view.Camera.fit(1_000_000, 1920)
+    State { name: "t", dna: move dna, sums: move sums, cam, width: 1920, target, anchor: 960.0, hit: Vec.filled(mutations.variants.len(), false), book: move mutations, longest: 1 }
+}
+
+/// A small ClinVar file: each row is position, ID, REF, ALT and INFO, separated by spaces.
+fn book(rows: Vec<str>) -> genome.clinvar.Book fails { genome.clinvar.BadRecord } {
+    let text = ""
+    for r in rows {
+        let c = r.split(" ")
+        text.push("21\t${c[0]}\t${c[1]}\t${c[2]}\t${c[3]}\t.\t.\t${c[4]}\n")
+    }
+    genome.clinvar.parse_vcf(std.bytes.of_str(text))?
+}
+
+test "a whole view still shows everything after the window changes width" {
+    let s = sample(genome.view.Camera.fit(1_000_000, 1920).per_px)?
+    for width in [1904u64, 800, 2560] {
+        s.resize(width)
+        assert s.cam == genome.view.Camera.fit(1_000_000, width)
+        assert s.target == s.cam.per_px
+    }
+}
+
+test "a close view keeps its place after the window changes width" {
+    let s = sample(1.0)?
+    s.cam = genome.view.Camera { start: 5000.0, per_px: 1.0 }
+    s.resize(1904)
+    assert s.cam == genome.view.Camera { start: 5000.0, per_px: 1.0 }
+}
+
+test "dragging during a zoom keeps the letter under the mouse" {
+    let s = sample(1.0)?
+    s.cam = genome.view.Camera { start: 400_000.0, per_px: 8.0 }
+    let _ = on(mut s, .Down(600.0), ui.Cmds.new<Msg>())
+    let held = s.cam.at(600.0)
+    for step in 1..=50u64 {
+        let x = 600.0 + step.to_f64()
+        let _ = on(mut s, .Move(x.to_f32()), ui.Cmds.new<Msg>())
+        let _ = s.glide(7_000_000)
+        assert ((s.cam.at(x) - held) / s.cam.per_px).abs() < 0.01
+    }
+}
+
+test "the strip covers the whole sequence at any display scaling" {
+    let s = sample(1.0)?
+    for percent in [75u64, 100, 125, 150, 160, 200] {
+        let columns: u64 = 1904
+        s.resize(std.f64.round(columns.to_f64() * 100.0 / percent.to_f64()).to_u64())
+        s.cam = genome.view.Camera.fit(s.dna.len, s.width)
+        let sharp = s.in_pixels(columns)
+        assert sharp.column(0, s.dna.len).0 == 0
+        assert sharp.column(columns - 1, s.dna.len).1 == s.dna.len
+    }
+}
+
+test "the strip and the mouse agree on the letter at any display scaling" {
+    let s = sample(1.0)?
+    let columns: u64 = 1904
+    for points in [2539u64, 1904, 1523, 1269, 952] {
+        s.resize(points)
+        for per_px in [0.05f64, 1.0, 40.0] {
+            s.cam = genome.view.Camera { start: 1234.5, per_px }
+            let sharp = s.in_pixels(columns)
+            for share in [0.0f64, 0.3, 0.77, 1.0] {
+                let under = s.cam.at(share * points.to_f64())
+                assert ((sharp.at(share * columns.to_f64()) - under) / per_px).abs() < 0.001
+            }
+        }
+    }
+}
+
+test "at 100% scaling the strip uses the camera unchanged" {
+    let s = sample(1.0)?
+    s.cam = genome.view.Camera { start: 77.25, per_px: 3.7 }
+    assert s.in_pixels(s.width) == s.cam
+}
+
+test "ruler labels stay inside the window" {
+    for x in [0.0f64, 3.0, 40.0, 950.0, 1890.0, 1904.0] {
+        let centre = label_centre(x, 10, 1904.0)
+        assert centre - 32.5 >= 0.0 && centre + 32.5 <= 1904.0
+    }
+    assert label_centre(950.0, 10, 1904.0) == 950.0
+    assert label_centre(5.0, 10, 20.0) == 5.0
+}
+
+test "the title reports unknown letters" {
+    assert unknown_note(0, 0, 100) == ""
+    assert unknown_note(0, 0, 0) == ""
+    assert unknown_note(6_621_364, 0, 46_709_983) == "   14.2% unknown"
+    assert unknown_note(1, 0, 1_000_000) == "   0.1% unknown"
+    assert unknown_note(9_999, 1, 10_000) == "   99.9% unknown (1 rare code)"
+    assert unknown_note(10, 10, 10) == "   100.0% unknown (10 rare codes)"
+    assert unknown_note(2000, 1500, 10_000) == "   20.0% unknown (1,500 rare codes)"
+}
+
+fn three() -> State fails { genome.clinvar.BadRecord } {
+    with_book(520.0, ["1000 11 A G GENEINFO=APP:1;CLNSIG=Pathogenic;CLNDN=Alzheimer_disease"
+        "500000 12 CAT C GENEINFO=APP:1;CLNSIG=Benign"
+        "900000 13 T C GENEINFO=SOD1:2;CLNSIG=Uncertain_significance"])?
+}
+
+fn send(mut s: State, move msg: Msg) { let _ = on(mut s, move msg, ui.Cmds.new<Msg>()) }
+
+test "typing searches, and a new search forgets the old one" {
+    let s = three()?
+    send(mut s, .Query("app"))
+    assert s.hits.len() == 2 && s.hit[0] && s.hit[1] && !s.hit[2]
+    send(mut s, .Pick(1))
+    assert s.selected == .Some(1)
+    send(mut s, .Query("SOD1"))
+    assert s.hits.len() == 1 && !s.hit[0] && !s.hit[1] && s.hit[2]
+    assert s.selected.is_none() && s.scroll == 0.0
+}
+
+test "Escape clears the search first" {
+    let s = three()?
+    send(mut s, .Query("app"))
+    send(mut s, .Back)
+    assert s.query.is_empty() && s.hits.is_empty() && !s.hit[0]
+}
+
+test "choosing a mutation ends with it in the middle" {
+    for width in [1920u64, 1536, 400] {
+        let s = three()?
+        s.resize(width)
+        for i in [1u64, 0, 2] {
+            send(mut s, .Pick(i))
+            let steps: u64 = 0
+            while s.glide(7_000_000) && steps < 1000 { steps += 1 }
+            assert steps > 100 && steps < 200
+            let m = s.book.variants[i]
+            let middle = m.pos.to_f64() - 1.0 + m.len.to_f64() / 2.0
+            assert (s.cam.at(width.to_f64() / 2.0) - middle).abs() < 0.001
+            assert s.cam.per_px < 0.2 && s.target == s.cam.per_px
+        }
+    }
+}
+
+test "the wheel, a drag and Home each end a jump" {
+    for kind in 0..3u64 {
+        let s = three()?
+        send(mut s, .Pick(1))
+        for _ in 0..20u64 { let _ = s.glide(7_000_000) }
+        assert s.flight.is_some()
+        send(mut s, if kind == 0 { Msg.Wheel(-100.0, 10.0) } else if kind == 1 { Msg.Down(10.0) } else { Msg.Fit })
+        assert s.flight.is_none()
+    }
+}
+
+test "the list scrolls only as far as its end" {
+    let s = three()?
+    s.height = genome.panel.TOP_H + 40.0
+    send(mut s, .Query("app"))
+    send(mut s, .Scroll(5000.0))
+    assert s.scroll == 2.0 * genome.panel.ROW_H - 40.0
+    send(mut s, .Scroll(-9000.0))
+    assert s.scroll == 0.0
+}
+
+test "mutations are looked for next to the sequence" {
+    assert mutations_path("data/chr21.fa") == "data/clinvar-chr21.vcf"
+    assert mutations_path("data\\chr21.fa") == "data/clinvar-chr21.vcf"
+    assert mutations_path("D:\\my.files\\x\\chr21.fa") == "D:/my.files/x/clinvar-chr21.vcf"
+    assert mutations_path("data/NC_000913.3.fasta") == "data/clinvar-NC_000913.3.vcf"
+    assert mutations_path("plain") == "./clinvar-plain.vcf" || mutations_path("plain") == "clinvar-plain.vcf"
+}
+
+fn belongs(rows: Vec<str>) -> u64 fails { genome.clinvar.BadRecord, genome.seq.BadLetter } {
+    let d = genome.seq.parse_fasta(std.bytes.of_str(">t\nACGTNACGT\n"))?
+    let b = book(rows)?
+    check_letters(d, b) catch { WrongSequence { id } => 1000 + id }
+}
+
+test "mutations for another sequence are refused" {
+    assert belongs(["1 5 A G X=1", "2 6 CGT C X=1", "9 7 T A X=1"])? == 3
+    assert belongs(["1 5 A G X=1", "2 6 A C X=1"])? == 1006
+    assert belongs(["9 8 TA T X=1"])? == 1008
+    assert belongs(["5 9 A T X=1"])? == 1009
+}
+
+test "a new search or Escape ends a jump where it is" {
+    for kind in 0..2u64 {
+        let s = three()?
+        send(mut s, .Query("app"))
+        send(mut s, .Pick(1))
+        for _ in 0..40u64 { let _ = s.glide(7_000_000) }
+        let here = s.cam
+        send(mut s, if kind == 0 { Msg.Back } else { Msg.Query("SOD1") })
+        assert !s.glide(7_000_000) && s.cam == here
+    }
+}
+
+test "a jump never shows anything outside the sequence" {
+    let s = with_book(520.0, ["3 1 A G X=1", "999990 2 A G X=1"])?
+    for i in [1u64, 0, 1] {
+        send(mut s, .Pick(i))
+        while s.glide(7_000_000) {
+            assert s.cam.start >= 0.0 && s.cam.at(1920.0) <= 1_000_000.001
+        }
+    }
+}
+
+test "a taller window does not leave a gap under the list" {
+    let s = three()?
+    s.set_height(genome.panel.TOP_H + 30.0)
+    send(mut s, .Query("app"))
+    send(mut s, .Scroll(5000.0))
+    assert s.scroll == 2.0 * genome.panel.ROW_H - 30.0
+    s.set_height(genome.panel.TOP_H + 300.0)
+    assert s.scroll == 0.0
+}
+
+test "a mutation far past the end is refused, not a crash" {
+    assert belongs(["18446744073709551615 4 A T X=1"])? == 1004
+}

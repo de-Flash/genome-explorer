@@ -1,0 +1,265 @@
+namespace genome.clinvar
+
+/// One VCF record line, with its line break.
+priv fn row(pos: str, id: str, ref: str, alt: str, info: str) -> str {
+    "21\t${pos}\t${id}\t${ref}\t${alt}\t.\t.\t${info}\n"
+}
+
+priv fn book(text: str) -> Book fails { BadRecord } {
+    parse_vcf(std.bytes.of_str(text))?
+}
+
+/// A record with the given INFO, read alone.
+priv fn single(info: str) -> Book fails { BadRecord } {
+    book(row("100", "7", "C", "T", info))?
+}
+
+/// The line number of the refused record, or 0 when the text is accepted.
+priv fn bad(text: str) -> u64 {
+    try {
+        let _ = book(text)?
+        0u64
+    } catch { BadRecord { line } => line }
+}
+
+priv fn found(b: Book, query: str) -> Vec<u32> {
+    // Filled first, to show that a search clears it.
+    let hits: Vec<u32> = [99, 98]
+    b.search(query, mut hits)
+    hits
+}
+
+const HEADER: str = "##fileformat=VCFv4.1\n##fileDate=2026-12-28\n##source=ClinVar\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+
+test "every field of a full record" {
+    let info = "ALLELEID=1;CLNDISDB=.;CLNDNINCL=Wrong_name;CLNDN=Down_syndrome|Alzheimer_disease;CLNHGVS=x;CLNREVSTAT=criteria_provided,_single_submitter;CLNSIG=Pathogenic;CLNSIGSCV=S;CLNVC=single_nucleotide_variant;CLNVCSO=SO:1;GENEINFO=APP:351|LOC1:9;MC=SO:0001583|missense_variant,SO:0001627|intron_variant;ORIGIN=1;RS=1555841977"
+    let b = book("${HEADER}${row("6116503", "433140", "C", "T", info)}")?
+    assert b.file_date == "2026-12-28"
+    assert b.variants.len() == 1
+    let v = b.variants[0]
+    assert v.pos == 6116503 && v.len == 1 && v.id == 433140 && v.rs == 1555841977
+    assert v.rating == .Harmful && v.stars == 1
+    assert b.reference(0) == std.bytes.of_str("C")
+    assert b.change(0) == "C > T"
+    assert b.genes(0) == "APP, LOC1"
+    assert b.conditions(0) == "Down syndrome; Alzheimer disease"
+    assert b.rating_text(0) == "Pathogenic"
+    assert b.review_text(0) == "criteria provided, single submitter"
+    assert b.effect(0) == "missense variant, intron variant"
+    assert b.kind(0) == "single nucleotide variant"
+}
+
+test "missing fields" {
+    for info in [".", "", "ALLELEID=1;ORIGIN=1", "CLNSIG=.;CLNDN=.;CLNREVSTAT=.;CLNVC=.;MC=.;GENEINFO=.;RS=."] {
+        let b = single(info)?
+        let v = b.variants[0]
+        assert b.file_date == ""
+        assert v.rs == 0 && v.rating == .Other && v.stars == 0
+        assert b.genes(0) == "" && b.conditions(0) == ""
+        assert b.rating_text(0) == "No inherited-disease rating"
+        assert b.review_text(0) == "" && b.effect(0) == "" && b.kind(0) == ""
+    }
+}
+
+test "keys match whole names only" {
+    let b = single("CLNDNINCL=A;CLNSIGINCL=Pathogenic;ORIGIN=5;XRS=4;CLNSIGCONF=Benign")?
+    assert b.conditions(0) == "" && b.rating_text(0) == "No inherited-disease rating"
+    assert b.variants[0].rs == 0 && b.variants[0].rating == .Other
+}
+
+priv fn rating_for(sig: str) -> Rating fails { BadRecord } {
+    single("CLNSIG=${sig}")?.variants[0].rating
+}
+
+test "each rating" {
+    for sig in ["Pathogenic", "Likely_pathogenic", "Pathogenic/Likely_pathogenic",
+        "Pathogenic,_low_penetrance", "Likely_pathogenic,_low_penetrance", "Pathogenic|risk_factor"] {
+        assert rating_for(sig)? == .Harmful
+    }
+    for sig in ["Benign", "Likely_benign", "Benign/Likely_benign", "Benign|other"] {
+        assert rating_for(sig)? == .Harmless
+    }
+    for sig in ["Uncertain_significance", "VUS-high", "Uncertain_significance|association"] {
+        assert rating_for(sig)? == .Uncertain
+    }
+    assert rating_for("Conflicting_classifications_of_pathogenicity|other|risk_factor")? == .Conflicting
+    for sig in [".", "not_provided", "risk_factor", "drug_response", "risk_factor|Pathogenic", "pathogenic"] {
+        assert rating_for(sig)? == .Other
+    }
+    let b = single("CLNSIG=Conflicting_classifications_of_pathogenicity|other|risk_factor")?
+    assert b.rating_text(0) == "Conflicting classifications of pathogenicity, other, risk factor"
+}
+
+priv fn stars_for(status: str) -> u8 fails { BadRecord } {
+    single("CLNREVSTAT=${status}")?.variants[0].stars
+}
+
+test "each star level" {
+    assert stars_for("practice_guideline")? == 4
+    assert stars_for("reviewed_by_expert_panel")? == 3
+    assert stars_for("criteria_provided,_multiple_submitters,_no_conflicts")? == 2
+    assert stars_for("criteria_provided,_conflicting_classifications")? == 1
+    assert stars_for("criteria_provided,_single_submitter")? == 1
+    assert stars_for("no_assertion_criteria_provided")? == 0
+    assert stars_for("no_classification_provided")? == 0
+    assert stars_for(".")? == 0
+}
+
+test "underscores and escapes" {
+    // Decoded: a space, "=", ";" and "~". Left as is: below 0x20, above 0x7E, bad digits, cut off.
+    let b = single("CLNDN=a%20b%3Dc%3bd%7E_%5F|%1F%7F%80%G1%2_%;CLNVC=x_%28y%29%4")?
+    assert b.conditions(0) == "a b=c;d~ _; %1F%7F%80%G1%2 %"
+    assert b.kind(0) == "x (y)%4"
+}
+
+test "empty parts of lists are skipped" {
+    let b = single("CLNDN=.|A||B|.;GENEINFO=G1:1||G2;MC=SO:1|a_b,SO:2,SO:3|.,SO:4|c")?
+    assert b.conditions(0) == "A; B"
+    assert b.genes(0) == "G1, G2"
+    assert b.effect(0) == "a b, c"
+}
+
+test "change cuts long sides and marks a missing ALT" {
+    let long = "ACGTACGTACGTACG"
+    let twelve = "ACGTACGTACGT"
+    let text = "${row("1", "1", long, twelve, ".")}${row("2", "2", "C", long, ".")}${row("3", "3", "C", ".", ".")}${row("4", "4", long, ".", ".")}"
+    let b = book(text)?
+    assert b.variants[0].len == 15
+    assert b.reference(0) == std.bytes.of_str(long)
+    assert b.change(0) == "ACGTACGTACGT... (15 letters) > ACGTACGTACGT"
+    assert b.change(1) == "C > ACGTACGTACGT... (15 letters)"
+    assert b.change(2) == "C (no change)"
+    assert b.change(3) == "ACGTACGTACGT... (15 letters) (no change)"
+    assert b.reference(3) == std.bytes.of_str(long)
+}
+
+test "CRLF, trailing blank lines and a missing last newline" {
+    let info = "CLNDN=A;RS=5"
+    let crlf = "##fileDate=2026-01-02\r\n#CHROM\r\n21\t5\t1\tA\tG\t.\t.\t${info}\r\n21\t5\t2\tA\tG\t.\t.\t${info}\r\n\r\n\r\n"
+    let b = book(crlf)?
+    assert b.file_date == "2026-01-02" && b.variants.len() == 2
+    assert b.conditions(1) == "A" && b.variants[1].rs == 5
+    let open_end = book("21\t5\t1\tA\tG\t.\t.\t${info}")?
+    assert open_end.variants.len() == 1 && open_end.variants[0].rs == 5
+    assert book("21\t5\t1\tA\tG\t.\t.\t.\textra\n\n")?.variants.len() == 1
+    assert book("")?.variants.len() == 0
+    assert book(HEADER)?.variants.len() == 0
+}
+
+test "every bad record reports its line" {
+    let good = row("100", "1", "A", "G", ".")
+    assert bad("${HEADER}${good}") == 0
+    // Fewer than eight columns.
+    assert bad("21\t5\t1\tA\tG\t.\t.\n") == 1
+    assert bad("${HEADER}${good}nonsense\n") == 6
+    assert bad(row("x", "1", "A", "G", ".")) == 1
+    assert bad(row("", "1", "A", "G", ".")) == 1
+    assert bad(row("-5", "1", "A", "G", ".")) == 1
+    assert bad(row("99999999999999999999", "1", "A", "G", ".")) == 1
+    assert bad("${good}${row("200", "1a", "A", "G", ".")}") == 2
+    assert bad("${good}${row("200", ".", "A", "G", ".")}") == 2
+    assert bad(row("0", "1", "A", "G", ".")) == 1
+    assert bad(row("5", "1", "", "G", ".")) == 1
+    assert bad(row("5", "1", ".", "G", ".")) == 1
+    assert bad("${good}${row("99", "2", "A", "G", ".")}") == 2
+    assert bad("${good}\n${good}") == 2
+    assert bad("\r\n\r\n${good}") == 1
+}
+
+test "first_from finds the first variant at or after a position" {
+    let text = "${row("10", "1", "A", "G", ".")}${row("20", "2", "A", "G", ".")}${row("20", "3", "A", "G", ".")}${row("30", "4", "A", "G", ".")}"
+    let b = book(text)?
+    assert b.first_from(0) == 0 && b.first_from(10) == 0 && b.first_from(11) == 1
+    assert b.first_from(20) == 1 && b.first_from(21) == 3 && b.first_from(30) == 3
+    assert b.first_from(31) == 4 && b.first_from(std.u64.MAX) == 4
+    assert book("")?.first_from(5) == 0
+}
+
+/// Five records; the second is a deletion of positions 200..=219.
+priv fn sample() -> Book fails { BadRecord } {
+    let a = row("100", "1000", "A", "G", "GENEINFO=APP:351;CLNDN=Alzheimer_disease;RS=123")
+    let b = row("200", "2000", "ACGTACGTACGTACGTACGT", "A", "GENEINFO=APPL:2|SOD1:3;CLNDN=Amyotrophic_lateral_sclerosis|not_provided;RS=4000000000")
+    let c = row("300", "123", "A", "G", "GENEINFO=SOD1:3;CLNDN=app_related_disease|APP-linked")
+    let d = row("400", "4000", "A", "G", "CLNDN=Down_syndrome|Down_syndrome_2;GENEINFO=DYRK1A:4|DYRK1A:4")
+    let e = row("500", "5000", "A", "G", "RS=123")
+    book("${a}${b}${c}${d}${e}")?
+}
+
+test "empty and unmatched queries" {
+    let b = sample()?
+    for query in ["", "   ", " \t ", "zzz", "rs999", "7", "rs0", ",", "app\n"] {
+        assert found(b, query).len() == 0
+    }
+}
+
+test "rs numbers" {
+    let b = sample()?
+    assert found(b, "rs123") == [0u32, 4]
+    assert found(b, "  RS123\t") == [0u32, 4]
+    assert found(b, "Rs4000000000") == [1u32]
+    // Records without an rs number never match.
+    assert found(b, "rs0").len() == 0
+    // Anything else after "rs" is a name.
+    assert found(b, "rs12a").len() == 0
+    assert found(b, "rs 123").len() == 0
+    assert found(b, "rs99999999999999999999999").len() == 0
+}
+
+test "numbers match a Variation ID or a covered position" {
+    let b = sample()?
+    assert found(b, "1000") == [0u32]
+    assert found(b, "123") == [2u32]
+    assert found(b, "1,000") == [0u32]
+    assert found(b, " ,2,0,0, ") == [1u32]
+    assert found(b, "200") == [1u32]
+    assert found(b, "210") == [1u32]
+    assert found(b, "219") == [1u32]
+    assert found(b, "220").len() == 0
+    assert found(b, "199").len() == 0
+    assert found(b, "18446744073709551615").len() == 0
+    assert found(b, "18446744073709551616").len() == 0
+    assert found(b, "999999999999999999999999999").len() == 0
+}
+
+test "a number matching an ID and a position gives file order" {
+    let text = "${row("50", "9", "AAAAAAAAAA", "A", ".")}${row("60", "55", "A", "G", ".")}${row("70", "1", "A", "G", ".")}"
+    assert found(book(text)?, "55") == [0u32, 1]
+}
+
+test "an exact gene wins over prefixes and conditions" {
+    let b = sample()?
+    assert found(b, "APP") == [0u32]
+    assert found(b, "app") == [0u32]
+    assert found(b, "sod1") == [1u32, 2]
+    assert found(b, "appl") == [1u32]
+}
+
+test "a partial name matches gene prefixes and conditions" {
+    let b = sample()?
+    assert found(b, "ap") == [0u32, 1, 2]
+    assert found(b, "SOD") == [1u32, 2]
+    // A gene starting with it in one record and a condition in others, each record once.
+    assert found(b, "a") == [0u32, 1, 2]
+    assert found(b, "disease") == [0u32, 2]
+    assert found(b, "Down_Syndrome") == [3u32]
+    assert found(b, "down syndrome") == [3u32]
+    assert found(b, "lateral_scler") == [1u32]
+    // Genes match by prefix only.
+    assert found(b, "od1").len() == 0
+    // A match never spans two condition names.
+    assert found(b, "sclerosis; not").len() == 0
+    assert found(b, "syndrome Down").len() == 0
+}
+
+test "the chromosome and genome version are read, and two chromosomes are refused" {
+    let b = book("##reference=GRCh38\n7\t5\t1\tA\tG\t.\t.\tX=1\n")?
+    assert b.chromosome == "7" && b.assembly == "GRCh38"
+    assert bad("7\t5\t1\tA\tG\t.\t.\tX=1\n8\t6\t2\tA\tG\t.\t.\tX=1\n") == 2
+}
+
+test "the first word of a mixed rating decides" {
+    for sig in ["Pathogenic/Likely_risk_allele", "Pathogenic/Likely_pathogenic/Pathogenic,_low_penetrance", "Likely_pathogenic,_low_penetrance|other"] {
+        assert single("CLNSIG=$sig")?.variants[0].rating == .Harmful
+    }
+    assert single("CLNSIG=Benign/Likely_benign|risk_factor")?.variants[0].rating == .Harmless
+}

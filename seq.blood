@@ -1,0 +1,320 @@
+/// DNA sequence storage: 2 bits per letter, a list of the unknown stretches, and running G+C
+/// totals for instant range counts.
+namespace genome.seq
+
+/// Letters between two saved G+C totals.
+pub const STEP: u64 = 256
+
+/// A byte that is not A, C, G, T or an IUPAC ambiguity code (either case), nor part of a line
+/// break, with its offset in the input.
+@derive(Copy, Eq, Show)
+pub struct BadLetter { pub at: u64, pub byte: u8 }
+
+/// A stretch of unknown letters `from..to`; `before` counts the unknown letters before it.
+@derive(Copy, Eq, Show)
+pub struct Unknown { pub from: u64, pub to: u64, pub before: u64 }
+
+/// A DNA sequence. Letter `i` is bits `2 * (i % 32)` of `words[i / 32]`: A 0, C 1, G 2, T 3.
+/// An unknown letter has code 0 there and lies in one of the `unknown` stretches.
+pub struct Dna {
+    pub words: Vec<u64>
+    pub len: u64
+    /// Sorted, non-empty stretches that never touch or overlap.
+    pub unknown: Vec<Unknown> = []
+    /// How many unknown letters were codes other than N.
+    pub rare: u64 = 0
+}
+
+/// `totals[k]` is the number of G and C letters before letter `k * STEP`.
+pub struct Summary { pub totals: Vec<u32> }
+
+/// The low bit of each of the 32 letters in a word.
+priv const LOW_BITS: u64 = 0x5555555555555555
+
+/// Whether `lower`, a byte with bit 5 set, is one of the codes R Y S W K M B D H V.
+priv fn is_rare_code(lower: u8) -> bool {
+    lower == 'r' || lower == 'y' || lower == 's' || lower == 'w' || lower == 'k'
+        || lower == 'm' || lower == 'b' || lower == 'd' || lower == 'h' || lower == 'v'
+}
+
+/// The 16 bits that eight letters take in a word, first letter lowest, if all eight bytes of
+/// `eight` are A, C, G or T in either case. Otherwise `std.u64.MAX`.
+priv fn pack_eight(eight: u64) -> u64 {
+    // Each byte's 2-bit code. For A C G T, bits 1..2 of the byte mixed with bits 2..3 give
+    // 0 1 2 3; the mask drops the bits that the shifts bring in from the next byte.
+    let codes = ((eight >> 1) ^ (eight >> 2)) & 0x0303030303030303
+    // Turns the codes back into capital letters. From 'A' (0x41), add 2 for the low bit, 6 for
+    // the high bit and 11 more for both: 'C' 0x43, 'G' 0x47, 'T' 0x54. No byte carries over.
+    let low = codes & 0x0101010101010101
+    let high = (codes >> 1) & 0x0101010101010101
+    let letters = 0x4141414141414141 + low * 2 + high * 6 + (low & high) * 11
+    // Clearing bit 5 makes a letter capital. A byte that is none of the eight letters never
+    // equals the letter its code stands for.
+    if letters != eight & 0xDFDFDFDFDFDFDFDF { return std.u64.MAX }
+    // Closes the gaps between the codes by joining neighbours: four groups of 4 bits, then two
+    // of 8 bits, then one of 16.
+    let fours = (codes | (codes >> 6)) & 0x000F000F000F000F
+    let bytes = (fours | (fours >> 12)) & 0x000000FF000000FF
+    (bytes | (bytes >> 24)) & 0xFFFF
+}
+
+/// Reads one FASTA record. Skips the `>` header line and line breaks (LF or CRLF).
+/// N and the other IUPAC ambiguity codes (R Y S W K M B D H V), either case, become unknown
+/// letters. Neighbouring ones form one stretch, also across line breaks.
+pub fn parse_fasta(text: [u8]) -> genome.seq.Dna fails { BadLetter } {
+    let n = text.len()
+    let i: u64 = 0
+    if n > 0 && text[0] == '>' {
+        while i < n && text[i] != '\n' {
+            i += 1
+        }
+    }
+    let words = Vec.with_capacity<u64>((n - i) / 32 + 1)
+    let word: u64 = 0
+    let shift: u64 = 0
+    let len: u64 = 0
+    let unknown: Vec<Unknown> = []
+    let unknown_count: u64 = 0
+    let rare: u64 = 0
+    while i < n {
+        // Eight ordinary letters at once. Anything else is read one byte at a time below.
+        if i + 8 <= n {
+            let packed = pack_eight(std.bytes.load_u64_le(text, i))
+            if packed != std.u64.MAX {
+                // The bits that do not fit in the word drop off its top.
+                word = word | (packed << shift)
+                if shift >= 48 {
+                    words.push(word)
+                    // The dropped bits start the next word. At 48 there are none, and this gives 0.
+                    word = packed >> (64 - shift)
+                    shift = shift + 16 - 64
+                } else {
+                    shift += 16
+                }
+                len += 8
+                i += 8
+                continue
+            }
+        }
+        let b = text[i]
+        let lower = b | 32
+        if lower == 'a' || lower == 'c' || lower == 'g' || lower == 't' {
+            // Bits 1..2 of the ASCII letter, mixed, give A 0, C 1, G 2, T 3 in either case.
+            let code = ((b >> 1) ^ (b >> 2)) & 3
+            word = word | (code.to_u64() << shift)
+            shift += 2
+            len += 1
+            if shift == 64 {
+                words.push(word)
+                word = 0
+                shift = 0
+            }
+        } else if !(b == '\n' || (b == '\r' && i + 1 < n && text[i + 1] == '\n')) {
+            if lower != 'n' {
+                if !is_rare_code(lower) {
+                    fail BadLetter { at: i, byte: b }
+                }
+                rare += 1
+            }
+            let count = unknown.len()
+            if count > 0 && unknown[count - 1].to == len {
+                unknown[count - 1].to = len + 1
+            } else {
+                unknown.push(Unknown { from: len, to: len + 1, before: unknown_count })
+            }
+            unknown_count += 1
+            // The letter's two bits stay 0.
+            shift += 2
+            len += 1
+            if shift == 64 {
+                words.push(word)
+                word = 0
+                shift = 0
+            }
+        }
+        i += 1
+    }
+    if shift > 0 {
+        words.push(word)
+    }
+    Dna { words, len, unknown, rare }
+}
+
+/// The splitmix64 output function: spreads any 64-bit value over all bits.
+@overflow(wrap)
+priv fn mix(x: u64) -> u64 {
+    let z = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9
+    let y = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    y ^ (y >> 31)
+}
+
+/// Smooth noise in -1..1: random values every `1 << bits` letters, joined by straight lines.
+@overflow(wrap)
+priv fn noise(key: u64, at: u64, bits: u64) -> f64 {
+    let node = at >> bits
+    let frac = (at - (node << bits)).to_f64() / (1u64 << bits).to_f64()
+    let salt = key + bits * 0xD1B54A32D192ED03
+    let a = (mix(salt + node) >> 48).to_f64()
+    let b = (mix(salt + node + 1) >> 48).to_f64()
+    (a + (b - a) * frac) / 32767.5 - 1.0
+}
+
+/// The G+C share, in 256ths, of the block of letters starting at `at`.
+priv fn gc_threshold(key: u64, at: u64) -> u64 {
+    let share = 0.5 + 0.12 * noise(key, at, 25) + 0.08 * noise(key, at, 21)
+        + 0.06 * noise(key, at, 16) + 0.05 * noise(key, at, 11)
+    (std.num.clamp(share, 0.3, 0.7) * 256.0).to_u64()
+}
+
+/// 32 letters, each G or C with probability `threshold / 256`.
+@overflow(wrap)
+priv fn random_word(mut state: u64, threshold: u64) -> u64 {
+    // Compares 32 random 8-bit numbers with the threshold at once, one bit per draw, from the
+    // lowest bit up. One draw serves two bit positions: the even and the odd bits.
+    let gc: u64 = 0
+    for pair in 0..4u64 {
+        state += 0x9E3779B97F4A7C15
+        let r = mix(state)
+        let first = r & LOW_BITS
+        let second = (r >> 1) & LOW_BITS
+        gc = if (threshold >> (pair * 2)) & 1 == 1 { gc | first } else { gc & first }
+        gc = if (threshold >> (pair * 2 + 1)) & 1 == 1 { gc | second } else { gc & second }
+    }
+    state += 0x9E3779B97F4A7C15
+    let low = mix(state) & LOW_BITS
+    // A letter is G or C when its two bits differ.
+    low | ((low ^ gc) << 1)
+}
+
+/// A repeatable made-up sequence of `len` letters whose G+C share drifts along its length.
+pub fn synthetic(len: u64, seed: u64) -> genome.seq.Dna {
+    let count = len / 32 + (if len % 32 == 0 { 0u64 } else { 1u64 })
+    let words = Vec.with_capacity<u64>(count)
+    let key = mix(seed ^ 0x243F6A8885A308D3)
+    let state = mix(key)
+    let threshold: u64 = 128
+    for w in 0..count {
+        // The share changes once per 8 words (256 letters).
+        if w % 8 == 0 {
+            threshold = gc_threshold(key, w * 32)
+        }
+        words.push(random_word(mut state, threshold))
+    }
+    if len % 32 != 0 {
+        let last = count - 1
+        words[last] = words[last] & ((1u64 << (2 * (len % 32))) - 1)
+    }
+    Dna { words, len }
+}
+
+/// The 2-bit code of letter `i`.
+pub fn Dna.code(d: genome.seq.Dna, i: u64) -> u8 {
+    ((d.words[i / 32] >> (2 * (i % 32))) & 3).to_u8()
+}
+
+/// How many stretches start before letter `x` (binary search).
+priv fn Dna.stretches_before(d: genome.seq.Dna, x: u64) -> u64 {
+    let low: u64 = 0
+    let high = d.unknown.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if d.unknown[mid].from < x {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    low
+}
+
+/// Unknown letters before letter `x`.
+priv fn Dna.unknown_before(d: genome.seq.Dna, x: u64) -> u64 {
+    let k = d.stretches_before(x)
+    if k == 0 { return 0 }
+    let s = d.unknown[k - 1]
+    s.before + std.num.min(x, s.to) - s.from
+}
+
+/// Unknown letters in `from..to`. Does not allocate.
+pub fn Dna.unknown_in(d: genome.seq.Dna, from: u64, to: u64) -> u64 {
+    let end = std.num.min(to, d.len)
+    if from >= end { return 0 }
+    d.unknown_before(end) - d.unknown_before(from)
+}
+
+/// Whether letter `i` is unknown. False past the end.
+pub fn Dna.is_unknown(d: genome.seq.Dna, i: u64) -> bool {
+    if i >= d.len { return false }
+    let k = d.stretches_before(i + 1)
+    k > 0 && i < d.unknown[k - 1].to
+}
+
+/// Letters `from..to` as uppercase ASCII, with N for every unknown letter.
+pub fn Dna.letters(d: genome.seq.Dna, from: u64, to: u64) -> Vec<u8> {
+    let end = std.num.min(to, d.len)
+    let start = std.num.min(from, end)
+    let out = Vec.with_capacity<u8>(end - start)
+    for i in start..end {
+        let code = d.code(i)
+        out.push(if code == 0 { 'A' } else if code == 1 { 'C' } else if code == 2 { 'G' } else { 'T' })
+    }
+    // Writes N over the stretches that reach into the range, starting with the last one that
+    // begins at or before `start`.
+    let k = d.stretches_before(start + 1)
+    if k > 0 { k -= 1 }
+    while k < d.unknown.len() && d.unknown[k].from < end {
+        let s = d.unknown[k]
+        for i in std.num.max(s.from, start)..std.num.min(s.to, end) {
+            out[i - start] = 'N'
+        }
+        k += 1
+    }
+    out
+}
+
+/// G and C letters in `from..to`, counted from the letters themselves.
+pub fn Dna.gc_direct(d: genome.seq.Dna, from: u64, to: u64) -> u64 {
+    let end = std.num.min(to, d.len)
+    if from >= end { return 0 }
+    let first = from / 32
+    let last = (end - 1) / 32
+    let total: u64 = 0
+    for w in first..=last {
+        let word = d.words[w]
+        let pairs = (word ^ (word >> 1)) & LOW_BITS
+        if w == first {
+            pairs = pairs & (std.u64.MAX << (2 * (from % 32)))
+        }
+        if w == last {
+            pairs = pairs & (std.u64.MAX >> (62 - 2 * ((end - 1) % 32)))
+        }
+        total += std.u64.popcount(pairs)
+    }
+    total
+}
+
+/// Builds the running totals in one pass.
+pub fn Summary.build(d: genome.seq.Dna) -> genome.seq.Summary {
+    let blocks = d.len / STEP
+    let totals = Vec.with_capacity<u32>(blocks + 1)
+    let total: u64 = 0
+    totals.push(0)
+    for k in 0..blocks {
+        total += d.gc_direct(k * STEP, (k + 1) * STEP)
+        totals.push(total.to_u32())
+    }
+    Summary { totals }
+}
+
+/// G and C letters before letter `i`, where `i` is at most `d.len`.
+priv fn Summary.before(s: genome.seq.Summary, d: genome.seq.Dna, i: u64) -> u64 {
+    let k = i / STEP
+    s.totals[k].to_u64() + d.gc_direct(k * STEP, i)
+}
+
+/// G and C letters in `from..to`, using the running totals. Equals `d.gc_direct(from, to)`.
+pub fn Summary.gc(s: genome.seq.Summary, d: genome.seq.Dna, from: u64, to: u64) -> u64 {
+    let end = std.num.min(to, d.len)
+    if from >= end { return 0 }
+    s.before(d, end) - s.before(d, from)
+}

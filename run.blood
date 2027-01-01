@@ -1,0 +1,226 @@
+/// Opening the window, the frame loop, the timed zoom test and the pictures.
+namespace genome.run
+
+/// Changes this program's own environment. Used once, before the window opens.
+extern service WinEnv { fn set(name: std.ffi.CStr, value: std.ffi.CStr) -> i32 = "SetEnvironmentVariableA" }
+
+pub enum Mode { Live, Bench, Shots(str) }
+
+/// How many frames the timed zoom ran and how long they took.
+pub struct Timing { pub frame_ns: Vec<u64>, pub work_ns: Vec<u64>, pub first_ns: u64 = 0, pub drift_px: f64 = 0.0 }
+
+const BENCH_NS: u64 = 10_000_000_000
+/// The window width in points, before any change by Windows or by `--scale`.
+const OPEN_WIDTH: u64 = 1920
+
+/// The value below which `pct` percent of the sorted times fall, in microseconds.
+fn percentile_us(sorted: Vec<u64>, pct: u64) -> u64 {
+    if sorted.is_empty() { return 0 }
+    sorted[(sorted.len() - 1) * pct / 100] / 1000
+}
+
+fn over(times: Vec<u64>, limit_ns: u64) -> u64 {
+    let n: u64 = 0
+    for t in times { if t > limit_ns { n += 1 } }
+    n
+}
+
+pub fn Timing.report(mut t: genome.run.Timing, pixels: u64) -> str {
+    let total: u64 = 0
+    for ns in t.frame_ns { total += ns }
+    t.frame_ns.sort()
+    t.work_ns.sort()
+    let n = t.frame_ns.len()
+    let late = over(t.frame_ns, 16_700_000)
+    let late144 = over(t.frame_ns, 6_950_000)
+    let lines: Vec<str> = ["width_px $pixels"
+        "frames $n in_ms ${total / 1_000_000}"
+        "frame_us p50 ${percentile_us(t.frame_ns, 50)} p99 ${percentile_us(t.frame_ns, 99)} max ${percentile_us(t.frame_ns, 100)}"
+        "work_us p50 ${percentile_us(t.work_ns, 50)} p99 ${percentile_us(t.work_ns, 99)} max ${percentile_us(t.work_ns, 100)}"
+        "over_16.7ms $late over_6.95ms $late144 over_50ms ${over(t.frame_ns, 50_000_000)}"
+        "first_frame_ms ${t.first_ns / 1_000_000}"
+        "anchor_drift_px ${t.drift_px}"]
+    std.text.join(lines, "\n")
+}
+
+/// The scripted zoom: in for 5 seconds, out for 5, with the anchor sweeping sideways.
+pub fn script(mut s: genome.State, at_ns: u64) -> f64 {
+    let t = std.num.min(at_ns, BENCH_NS).to_f64() / BENCH_NS.to_f64()
+    let depth = 1.0 - (2.0 * t - 1.0).abs()
+    let wide = genome.view.Camera.fit(s.dna.len, s.width).per_px
+    let close = 1.0 / genome.view.MAX_PX_PER_LETTER
+    let per_px = wide * std.f64.pow(close / wide, depth)
+    let x = s.width.to_f64() * (0.5 + 0.3 * std.f64.sin(t * std.f64.TAU))
+    let before = s.cam.at(x)
+    let old = s.cam
+    s.cam = s.cam.zoom(x, per_px / s.cam.per_px, s.dna.len, s.width)
+    s.target = s.cam.per_px
+    let most = s.dna.len.to_f64() - s.width.to_f64() * s.cam.per_px
+    let clamped = s.cam.start <= 0.0 || s.cam.start >= most - 0.001 || old.per_px == s.cam.per_px
+    if clamped { 0.0 } else { ((s.cam.at(x) - before) / s.cam.per_px).abs() }
+}
+
+/// The opened file, or the message that says why it could not be opened.
+fn load(path: str, synthetic: bool) -> Result<genome.State, str> needs { std.sys.Fs } {
+    try { .Ok(genome.open_state(path, synthetic, OPEN_WIDTH)?) } catch {
+        genome.seq.BadLetter { at, byte } => .Err("$path: byte $at is $byte, not a DNA letter")
+        genome.clinvar.BadRecord { line } => .Err("${genome.mutations_path(path)}: line $line is not a ClinVar record")
+        genome.WrongSequence { id } => .Err("${genome.mutations_path(path)} does not belong to this sequence: ClinVar variation $id has other letters")
+        e => .Err("Could not read $path")
+    }
+}
+
+/// Opens the window, `h` points high. The caller closes it.
+fn open_window(h: f32, percent: u64) -> ui.Window needs { ui.WindowHost } {
+    // Scaling a full-width window would push its right edge off the screen.
+    let open_w = if percent > 100 { 1900.0 * 100.0 / percent.to_f32() } else { OPEN_WIDTH.to_f32() }
+    ui.Window.open(open_w, h, "Genome Explorer", .Dark, ui.SurfaceMode.Standard {})
+}
+
+/// Runs the window `sh`, opened `h` points high, until it closes. `started_ns` is when the program
+/// began. `percent` magnifies the window on top of the scaling Windows already applies.
+pub fn window(mut s: genome.State, mut sh: ui.Window, h: f32, mode: genome.run.Mode, started_ns: u64, percent: u64, find: str) -> u8 needs { ui.WindowHost, std.sys.Stdio } {
+    if !sh.is_open() { return 2 }
+    if percent != 100 && !sh.set_ui_scale(percent * 10) { std.sys.Stdio.eprintln("could not set the scale") }
+    // A normal window cannot be as wide as the screen, so the timed test fills it.
+    if mode is .Bench { ui.engine.Backend.fullscreen(mut sh) }
+    let scene = ui.Scene.new<genome.Msg>(s.width.to_f32(), h)
+    let pixels: Vec<u8> = []
+    let blank = ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }
+    let events: Vec<ui.engine.HostEvent> = Vec.filled(32, blank)
+    let timing = Timing { frame_ns: Vec.with_capacity(8192), work_ns: Vec.with_capacity(8192) }
+    let live = mode is .Live
+    let painted = genome.view.Camera { start: -1.0, per_px: 0.0 }
+    let marks: Vec<u8> = []
+    let tally: Vec<u32> = []
+    let marked: u64 = 0
+    let slowest_search: u64 = 0
+    s.height = h.to_f64()
+    if !find.is_empty() {
+        if s.has_book() { s.search(find) } else { std.sys.Stdio.eprintln("There are no mutations to search") }
+    }
+    let moving = true
+    let last = std.perf.now_ns()
+    let bench_from: u64 = 0
+    let frame: u64 = 0
+    let columns: u64 = 0
+    loop {
+        let wait: u64 = if live && !moving { 50 } else { 0 }
+        if !sh.poll_inputs_with(wait, mut events.items.slice_mut(0, 32), mut scene, mut s, ui.OutlineText {}, genome.draw, genome.on) { break }
+        let searched = s.searches != marked
+        let now = std.perf.now_ns()
+        let dt = now - last
+        last = now
+        // The mouse and the layout use points; the strip has one column per screen pixel.
+        let points = std.f64.round(scene.slab.v.vw.to_f64()).to_u64()
+        if points > 0 && points != s.width { s.resize(points) }
+        s.set_height(scene.slab.v.vh.to_f64())
+        columns = sh.pixel_size().w.to_u64()
+        match mode {
+            .Live => moving = s.glide(std.num.min(dt, 50_000_000))
+            .Bench => if frame >= 30 {
+                if frame == 30 {
+                    bench_from = now
+                    s.cam = genome.view.Camera.fit(s.dna.len, s.width)
+                } else { timing.frame_ns.push(dt) }
+                if now - bench_from >= BENCH_NS { break }
+                timing.drift_px = std.f64.max(timing.drift_px, script(mut s, now - bench_from))
+            }
+            .Shots(_) => if frame % 10 == 0 {
+                let wide = genome.view.Camera.fit(s.dna.len, s.width)
+                let per_px = match frame / 10 { 0 => wide.per_px, 1 => 12.0, 2 => 0.25, _ => 1.0 / genome.view.MAX_PX_PER_LETTER }
+                s.cam = wide.zoom(s.width.to_f64() * 0.4, per_px / wide.per_px, s.dna.len, s.width)
+            }
+        }
+        // Compared in screen pixels, so a change of scaling alone also repaints the strip.
+        let sharp = if columns > 0 { s.in_pixels(columns) } else { painted }
+        if columns > 0 && (sharp != painted || pixels.len() != columns * 4 || searched) {
+            if pixels.len() != columns * 4 { pixels = Vec.filled(columns * 4, 0) }
+            genome.view.paint(s.dna, s.sums, sharp, columns, mut pixels.items.slice_mut(0, columns * 4))
+            s.image = sh.replace_image(s.image, pixels.view_of(), columns, 1)
+            if s.has_book() {
+                let size = columns * genome.marks.ROWS * 4
+                if marks.len() != size { marks = Vec.filled(size, 0) }
+                genome.marks.paint(s.book, s.hit, !s.query.trim().is_empty(), s.longest, sharp, columns, mut tally, mut marks.items.slice_mut(0, size))
+                s.marks = sh.replace_image(s.marks, marks.view_of(), columns, genome.marks.ROWS)
+            }
+            painted = sharp
+            marked = s.searches
+            scene.invalidate()
+        }
+        let kind = scene.step_host_with(s, mut sh, genome.draw)
+        let work = std.perf.now_ns() - now
+        let _ = sh.present(mut scene, kind, scene.wants_frame() || !live || moving)
+        if searched && frame > 0 { slowest_search = std.num.max(slowest_search, std.perf.now_ns() - s.asked_ns) }
+        if frame == 0 { timing.first_ns = std.perf.now_ns() - started_ns }
+        if bench_from > 0 { timing.work_ns.push(work) }
+        if mode is .Shots(dir) {
+            if frame % 10 == 8 && !sh.screenshot("$dir/zoom-${frame / 10}.png") { std.sys.Stdio.eprintln("screenshot failed") }
+            if frame == 39 { break }
+        }
+        frame += 1
+    }
+    if mode is .Bench { std.sys.Stdio.eprintln(timing.report(columns)) }
+    if live { std.sys.Stdio.eprintln("first_frame_ms ${timing.first_ns / 1_000_000} wheels ${s.wheels} letter_under_mouse ${s.cam.at(s.mouse)} per_px ${s.cam.per_px} middle ${s.cam.at(s.width.to_f64() / 2.0)} searches ${s.searches} slowest_search_us ${slowest_search / 1000} hits ${s.hits.len()} chosen ${if s.selected is .Some(i) { s.book.variants[i].id } else { 0 }}") }
+    0
+}
+
+pub fn main() -> u8 {
+    let started = std.perf.now_ns()
+    provide { std.sys.Host, ui.WindowHost, WinEnv, std.tasks.PoolTasks } {
+        // Coloured text smoothing keeps about 50 MB of extra buffers in the `ui` package. Without
+        // it text is smoothed in greys. If `ui` ever drops this setting, only memory use changes.
+        let _ = WinEnv.set(c"BLOOD_UI_CLEARTYPE", c"0")
+        let path = "data/NC_000913.3.fasta"
+        let synthetic = false
+        let percent: u64 = 100
+        let find = ""
+        let mode = Mode.Live
+        let args = std.os.args()
+        let i: u64 = 0
+        while i < args.len() {
+            match args[i] {
+                "--synthetic" => synthetic = true
+                "--bench" => mode = .Bench
+                "--shots" => {
+                    i += 1
+                    mode = .Shots(if i < args.len() { args[i].clone() } else { "out" })
+                }
+                "--search" => {
+                    i += 1
+                    find = if i < args.len() { args[i].clone() } else { "" }
+                }
+                "--scale" => {
+                    i += 1
+                    percent = if i < args.len() { std.num.parse_u64(args[i]) catch { std.Malformed { .. } | std.Overflow => 0 } } else { 0 }
+                    if percent < 75 || percent > 160 {
+                        std.sys.Stdio.eprintln("--scale needs a number from 75 to 160")
+                        return 1
+                    }
+                }
+                _ => path = args[i].clone()
+            }
+            i += 1
+        }
+        // The window opens before the file has been read, so its height depends only on whether
+        // there is a mutations file. If that cannot be told, `load` reports the problem.
+        let beside = !synthetic && (std.sys.Fs.exists(genome.mutations_path(path)) catch { std.sys.IoError { .. } => false })
+        let h: f32 = if beside { 760.0 } else { 500.0 }
+        // Reading a large file and opening the window both take a while, so the file loads on a
+        // second thread meanwhile and the first picture appears sooner.
+        let (sh, loaded) = scope {
+            let job = fork { load(path, synthetic) }
+            let sh = open_window(h, percent)
+            (sh, job.join_ok())
+        }
+        defer sh.close()
+        let s = match move loaded {
+            .Ok(state) => state
+            .Err(why) => {
+                std.sys.Stdio.eprintln(why)
+                return 1
+            }
+        }
+        window(mut s, mut sh, h, mode, started, percent, find)
+    }
+}

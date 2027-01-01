@@ -1,0 +1,108 @@
+/// The mutation row: one bar per screen column, coloured by ClinVar's rating. Pure code.
+namespace genome.marks
+
+/// Pixel rows in the image.
+pub const ROWS: u64 = 40
+
+/// Three rows stay free, so that the tallest bars do not touch the DNA above them.
+pub const TALLEST: u64 = ROWS - 3
+
+/// The colour under the bars, and that of bars the search left out.
+const EMPTY: u32 = 0x181b23
+const DIMMED: u32 = 0x343945
+
+/// Chosen by measuring: any two differ clearly for normal sight and the three common kinds of
+/// colour blindness, and none is a colour of a DNA letter, where orange would look harmful.
+pub fn rating_rgb(r: genome.clinvar.Rating) -> u32 {
+    match r {
+        .Harmful => 0xd61b94
+        .Uncertain => 0xf0fbf4
+        .Conflicting => 0xf5a8f1
+        .Harmless => 0x1572d4
+        .Other => 0xb3b471
+    }
+}
+
+/// The place of a rating in a bar, from the bottom up.
+fn layer(r: genome.clinvar.Rating) -> u64 {
+    match r { .Harmful => 0, .Uncertain => 1, .Conflicting => 2, .Harmless => 3, .Other => 4 }
+}
+
+/// In the order of a bar, from the bottom up.
+pub const RATINGS: [genome.clinvar.Rating; 5] = [.Harmful, .Uncertain, .Conflicting, .Harmless, .Other]
+
+/// Pixel rows for `n` mutations in one column: 12 for one, 2.8 more for each doubling.
+pub fn bar_rows(n: u64) -> u64 {
+    if n == 0 { return 0 }
+    std.num.min(12 + std.f64.to_u64(2.8 * std.f64.log2(n.to_f64())), TALLEST)
+}
+
+/// The columns `from..to` showing letters `first..end` (counted from 0), before clipping to the
+/// window. These are the columns in which `Camera.column` includes one of the letters.
+pub fn columns(c: genome.view.Camera, first: u64, end: u64) -> (i64, i64) {
+    if c.per_px >= 1.0 {
+        // The last column that begins before the letter ends, as `Camera.column` rounds it.
+        (column_of(c, first), column_of(c, end - 1) + 1)
+    } else {
+        // A column shows the letter under its centre.
+        (whole(std.f64.ceil((first.to_f64() - c.start) / c.per_px - 0.5)), whole(std.f64.ceil((end.to_f64() - c.start) / c.per_px - 0.5)))
+    }
+}
+
+fn column_of(c: genome.view.Camera, letter: u64) -> i64 {
+    whole(std.f64.ceil((letter.to_f64() + 1.0 - genome.view.EDGE_SLACK - c.start) / c.per_px) - 1.0)
+}
+
+fn whole(x: f64) -> i64 { std.f64.to_i64(std.f64.max(-1.0e9, std.f64.min(1.0e9, x))) }
+
+/// Paints `width` by `ROWS` RGBA8 pixels. `c` is in screen pixels and `longest` the longest
+/// mutation in letters. With `filter`, only mutations marked in `hit` are coloured. `tally` is
+/// scratch space, kept between calls so painting does not allocate.
+pub fn paint(b: genome.clinvar.Book, hit: Vec<bool>, filter: bool, longest: u64, c: genome.view.Camera, width: u64,
+    mut tally: Vec<u32>, mut rgba: [u8]) {
+    // Five ratings, then the mutations the search left out.
+    tally.clear()
+    for _ in 0..width * 6 { tally.push(0) }
+    let first = std.f64.to_u64(std.f64.max(c.start, 0.0))
+    let end = std.f64.to_u64(std.f64.max(c.at(width.to_f64()), 0.0)) + 1
+    // A long mutation may begin left of the window; `pos` counts from 1.
+    let i = b.first_from(if first + 1 > longest { first + 1 - longest } else { 1 })
+    while i < b.variants.len() {
+        let m = b.variants[i]
+        if m.pos > end { break }
+        let (from, to) = columns(c, m.pos - 1, m.pos - 1 + m.len)
+        let kind = if filter && !hit[i] { 5 } else { layer(m.rating) }
+        let x = std.num.max(from, 0).to_u64()
+        let stop = std.num.min(std.num.max(to, 0).to_u64(), width)
+        while x < stop {
+            tally[x * 6 + kind] += 1
+            x += 1
+        }
+        i += 1
+    }
+    for x in 0..width { bar(tally, x, width, mut rgba) }
+}
+
+/// One column: a dim bar for everything there, and over it the coloured bar.
+fn bar(tally: Vec<u32>, x: u64, width: u64, mut rgba: [u8]) {
+    let coloured: u64 = 0
+    for k in 0..5u64 { coloured += tally[x * 6 + k].to_u64() }
+    let back = bar_rows(coloured + tally[x * 6 + 5].to_u64())
+    let front = bar_rows(coloured)
+    let kind: u64 = 0
+    let below = tally[x * 6].to_u64()
+    for row in 0..ROWS {
+        // `row` counts from the bottom. A rating changes where its share of the bar ends, and
+        // harmful ones always keep the lowest row.
+        while row < front && kind < 4 && row * coloured >= below * front {
+            kind += 1
+            below += tally[x * 6 + kind].to_u64()
+        }
+        let rgb = if row < front { rating_rgb(RATINGS[kind]) } else if row < back { DIMMED } else { EMPTY }
+        let at = ((ROWS - 1 - row) * width + x) * 4
+        rgba[at] = (rgb >> 16).to_u8()
+        rgba[at + 1] = ((rgb >> 8) & 255).to_u8()
+        rgba[at + 2] = (rgb & 255).to_u8()
+        rgba[at + 3] = 255
+    }
+}

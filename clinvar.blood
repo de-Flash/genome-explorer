@@ -1,0 +1,625 @@
+/// ClinVar variants read from a VCF file, and searching them.
+///
+/// The file's text is not kept. Each record is a fixed-size `Variant`; REF and ALT letters are
+/// joined in one buffer; every other text is stored once and referred to by number.
+namespace genome.clinvar
+
+@derive(Copy, Eq, Show)
+pub enum Rating { Harmful, Uncertain, Conflicting, Harmless, Other }
+
+/// `line` counts from 1.
+@derive(Copy, Eq, Show)
+pub struct BadRecord { pub line: u64 }
+
+@derive(Copy)
+pub struct Variant {
+    /// The first letter, counted from 1.
+    pub pos: u64
+    /// Letters of REF, at least 1.
+    pub len: u64
+    /// ClinVar Variation ID.
+    pub id: u64
+    /// dbSNP number, 0 when missing.
+    pub rs: u64
+    pub rating: Rating
+    pub stars: u8
+    /// REF starts here in `Book.letters`, and ALT follows it.
+    priv at: u32
+    /// 0 when ALT is missing.
+    priv alt_len: u32
+    /// Set numbers in `Book.gene_sets` and `Book.condition_sets`.
+    priv genes: u32
+    priv conditions: u32
+    /// Places in the `Book` text lists. 0 is the missing value.
+    priv sig: u32
+    priv effect: u32
+    /// These two lists are short, and 16 bits keep a `Variant` at 64 bytes.
+    priv review: u16
+    priv kind: u16
+}
+
+/// Sets of names, such as the genes of one record. Set 0 is empty.
+priv struct Groups {
+    /// Every name once, as shown.
+    pub names: Vec<str> = []
+    /// `names` in lower case, for searching.
+    pub folded: Vec<str> = []
+    /// Set `s` is `members[ends[s - 1]..ends[s]]`.
+    pub members: Vec<u32> = []
+    pub ends: Vec<u32>
+}
+
+pub struct Book {
+    /// In position order, as in the file.
+    pub variants: Vec<Variant>
+    /// From the `##fileDate=` line, or "".
+    pub file_date: str
+    /// The version of the human genome that positions refer to, from `##reference=`, or "".
+    pub assembly: str
+    /// The CHROM column, the same for every record.
+    pub chromosome: str
+    priv letters: Vec<u8>
+    priv gene_sets: Groups
+    priv condition_sets: Groups
+    priv sigs: Vec<str>
+    priv reviews: Vec<str>
+    priv effects: Vec<str>
+    priv kinds: Vec<str>
+}
+
+/// The parts of a record that are only needed while reading.
+priv struct Seen {
+    pub gene_names: Map<str, u32>
+    pub gene_values: Map<str, u32>
+    pub condition_names: Map<str, u32>
+    pub condition_values: Map<str, u32>
+    pub sigs: Map<str, u32>
+    pub reviews: Map<str, u32>
+    pub effects: Map<str, u32>
+    pub kinds: Map<str, u32>
+    /// The rating for each entry of `Book.sigs`.
+    pub ratings: Vec<Rating>
+    /// The stars for each entry of `Book.reviews`.
+    pub stars: Vec<u8>
+}
+
+/// A stretch `from..to` of the INFO column.
+@derive(Copy)
+priv struct Span { pub from: u64 = 0, pub to: u64 = 0 }
+
+/// Where the INFO values that are used lie. A missing one is empty.
+priv struct Info {
+    pub conditions: Span = Span {}
+    pub review: Span = Span {}
+    pub sig: Span = Span {}
+    pub kind: Span = Span {}
+    pub genes: Span = Span {}
+    pub effect: Span = Span {}
+    pub rs: Span = Span {}
+}
+
+priv fn hex_digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    let lower = b | 32
+    if lower >= 'a' && lower <= 'f' { return .Some(lower - 'a' + 10) }
+    .None
+}
+
+/// `raw` as shown: "_" becomes a space, and %XX is decoded when it is printable ASCII.
+priv fn clean(raw: [u8]) -> str {
+    let n = raw.len()
+    let out = Vec.with_capacity<u8>(n)
+    let i: u64 = 0
+    while i < n {
+        let b = raw[i]
+        if b == '%' && i + 2 < n {
+            if hex_digit(raw[i + 1]) is .Some(high) && hex_digit(raw[i + 2]) is .Some(low) {
+                if high >= 2 && high <= 7 {
+                    let decoded = high * 16 + low
+                    if decoded <= 0x7E {
+                        out.push(decoded)
+                        i += 3
+                        continue
+                    }
+                }
+            }
+        }
+        out.push(if b == '_' { ' ' } else { b })
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The number written by `digits`: none when empty, not all digits, or too large.
+priv fn number(digits: [u8]) -> Option<u64> {
+    if digits.len() == 0 { return .None }
+    let value: u64 = 0
+    for i in 0..digits.len() {
+        let b = digits[i]
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        if value > (std.u64.MAX - d) / 10 { return .None }
+        value = value * 10 + d
+    }
+    .Some(value)
+}
+
+/// The number of `raw` in `ids`, and whether it was added just now as `next`.
+priv fn intern(mut ids: Map<str, u32>, raw: [u8], next: u64) -> (u32, bool) {
+    let key = std.text.from_utf8_lossy(raw)
+    if ids.lookup(key) is .Some(id) { return (id, false) }
+    let id = next.to_u32()
+    ids.insert(move key, id)
+    (id, true)
+}
+
+priv fn rating_of(sig: [u8]) -> Rating {
+    // The first of several words decides: "Pathogenic/Likely_pathogenic" and
+    // "Pathogenic,_low_penetrance" are both harmful.
+    let end = std.bytes.find_byte(sig, 0, sig.len(), '|')
+    let slash = std.bytes.find_byte(sig, 0, end, '/')
+    let base = std.bytes.find_byte(sig, 0, slash, ',')
+    match std.text.from_utf8_lossy(sig[0..base]) {
+        "Pathogenic" | "Likely_pathogenic" => .Harmful,
+        "Benign" | "Likely_benign" => .Harmless,
+        "Uncertain_significance" | "VUS-high" => .Uncertain,
+        "Conflicting_classifications_of_pathogenicity" => .Conflicting,
+        _ => .Other,
+    }
+}
+
+priv fn stars_of(review: [u8]) -> u8 {
+    match std.text.from_utf8_lossy(review) {
+        "practice_guideline" => 4,
+        "reviewed_by_expert_panel" => 3,
+        "criteria_provided,_multiple_submitters,_no_conflicts" => 2,
+        "criteria_provided,_conflicting_classifications" => 1,
+        "criteria_provided,_single_submitter" => 1,
+        _ => 0,
+    }
+}
+
+/// "|" shown as ", ".
+priv fn sig_shown(raw: [u8]) -> str {
+    clean(raw).replace("|", ", ")
+}
+
+/// The names after "|" in each comma-separated MC entry.
+priv fn effect_shown(raw: [u8]) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < raw.len() {
+        let end = std.bytes.find_byte(raw, at, raw.len(), ',')
+        let bar = std.bytes.find_byte(raw, at, end, '|')
+        if bar < end {
+            let name = raw[bar + 1..end]
+            if name.len() > 0 && !(name.len() == 1 && name[0] == '.') {
+                if !out.is_empty() { out.push(", ") }
+                out.push(clean(name))
+            }
+        }
+        at = end + 1
+    }
+    out
+}
+
+/// The number of the set named by `value`, splitting it at "|" the first time it is seen.
+/// With `symbols`, each part is `SYMBOL:number` and only the symbol is kept.
+priv fn Groups.add(
+    mut g: genome.clinvar.Groups,
+    mut values: Map<str, u32>,
+    mut names: Map<str, u32>,
+    value: [u8],
+    symbols: bool,
+) -> u32 {
+    if value.len() == 0 { return 0 }
+    let (set, is_new) = intern(mut values, value, g.ends.len())
+    if !is_new { return set }
+    let at: u64 = 0
+    while at < value.len() {
+        let end = std.bytes.find_byte(value, at, value.len(), '|')
+        let stop = if symbols { std.bytes.find_byte(value, at, end, ':') } else { end }
+        let name = value[at..stop]
+        if name.len() > 0 && !(name.len() == 1 && name[0] == '.') {
+            let (id, added) = intern(mut names, name, g.names.len())
+            if added {
+                let shown = clean(name)
+                g.folded.push(std.text.ascii_lower_str(shown))
+                g.names.push(move shown)
+            }
+            g.members.push(id)
+        }
+        at = end + 1
+    }
+    g.ends.push(g.members.len().to_u32())
+    set
+}
+
+priv fn Groups.joined(g: genome.clinvar.Groups, set: u32, separator: str) -> str {
+    let s = set.to_u64()
+    let out = ""
+    if s == 0 { return out }
+    let from = g.ends[s - 1].to_u64()
+    let to = g.ends[s].to_u64()
+    for k in from..to {
+        if k > from { out.push(separator) }
+        out.push(g.names[g.members[k].to_u64()])
+    }
+    out
+}
+
+/// For each set, whether any of its names is marked in `wanted`.
+priv fn Groups.sets_with(g: genome.clinvar.Groups, wanted: Vec<bool>) -> Vec<bool> {
+    let out = Vec.with_capacity<bool>(g.ends.len())
+    let from: u64 = 0
+    for s in 0..g.ends.len() {
+        let to = g.ends[s].to_u64()
+        let found = false
+        for k in from..to {
+            if wanted[g.members[k].to_u64()] { found = true }
+        }
+        out.push(found)
+        from = to
+    }
+    out
+}
+
+/// Reads the `KEY=value;...` column in one pass. "." counts as missing.
+priv fn read_info(column: [u8]) -> Info {
+    let info = Info {}
+    let n = column.len()
+    let at: u64 = 0
+    while at < n {
+        let end = std.bytes.find_byte(column, at, n, ';')
+        let eq = std.bytes.find_byte(column, at, end, '=')
+        if eq < end {
+            let value = Span { from: eq + 1, to: end }
+            if !(value.from + 1 == end && column[value.from] == '.') {
+                match std.text.from_utf8_lossy(column[at..eq]) {
+                    "CLNDN" => info.conditions = value,
+                    "CLNREVSTAT" => info.review = value,
+                    "CLNSIG" => info.sig = value,
+                    "CLNVC" => info.kind = value,
+                    "GENEINFO" => info.genes = value,
+                    "MC" => info.effect = value,
+                    "RS" => info.rs = value,
+                    _ => {},
+                }
+            }
+        }
+        at = end + 1
+    }
+    info
+}
+
+/// The end of the column starting at `at`: the next tab, or the end of the line.
+priv fn column_end(line: [u8], at: u64) -> u64 {
+    std.bytes.find_byte(line, at, line.len(), '\t')
+}
+
+/// Adds the record on `line` to the book. False when the line is not a good record.
+priv fn Book.add(mut b: genome.clinvar.Book, mut seen: Seen, line: [u8]) -> bool {
+    let n = line.len()
+    // The first eight columns are `line[starts[c]..ends[c]]`.
+    let starts: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let ends: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let at: u64 = 0
+    for c in 0..8u64 {
+        if at > n { return false }
+        starts[c] = at
+        ends[c] = column_end(line, at)
+        at = ends[c] + 1
+    }
+    let .Some(pos) = number(line[starts[1]..ends[1]]) else { return false }
+    let .Some(id) = number(line[starts[2]..ends[2]]) else { return false }
+    let letters = line[starts[3]..ends[3]]
+    if pos == 0 || letters.len() == 0 || (letters.len() == 1 && letters[0] == '.') { return false }
+    let count = b.variants.len()
+    let chromosome = line[starts[0]..ends[0]]
+    if count == 0 {
+        b.chromosome = std.text.from_utf8_lossy(chromosome)
+    } else if pos < b.variants[count - 1].pos || !std.bytes.eq(chromosome, b.chromosome) {
+        return false
+    }
+    let alt = line[starts[4]..ends[4]]
+    let alt_len = if alt.len() == 1 && alt[0] == '.' { 0u64 } else { alt.len() }
+    let start = b.letters.len()
+    for i in 0..letters.len() {
+        b.letters.push(letters[i])
+    }
+    for i in 0..alt_len {
+        b.letters.push(alt[i])
+    }
+
+    let column = line[starts[7]..ends[7]]
+    let info = read_info(column)
+    // dbSNP numbers; only the first is kept if there are several.
+    let rs_text = column[info.rs.from..info.rs.to]
+    let rs_end = std.bytes.find_byte(rs_text, 0, rs_text.len(), '|')
+    let rs = number(rs_text[0..rs_end]) ?? 0
+
+    let genes = b.gene_sets.add(
+        mut seen.gene_values,
+        mut seen.gene_names,
+        column[info.genes.from..info.genes.to],
+        true,
+    )
+    let conditions = b.condition_sets.add(
+        mut seen.condition_values,
+        mut seen.condition_names,
+        column[info.conditions.from..info.conditions.to],
+        false,
+    )
+
+    let sig: u32 = 0
+    let sig_raw = column[info.sig.from..info.sig.to]
+    if sig_raw.len() > 0 {
+        let (k, added) = intern(mut seen.sigs, sig_raw, b.sigs.len())
+        if added {
+            b.sigs.push(sig_shown(sig_raw))
+            seen.ratings.push(rating_of(sig_raw))
+        }
+        sig = k
+    }
+    let review: u32 = 0
+    let review_raw = column[info.review.from..info.review.to]
+    if review_raw.len() > 0 {
+        let (k, added) = intern(mut seen.reviews, review_raw, b.reviews.len())
+        if added {
+            b.reviews.push(clean(review_raw))
+            seen.stars.push(stars_of(review_raw))
+        }
+        review = k
+    }
+    let effect: u32 = 0
+    let effect_raw = column[info.effect.from..info.effect.to]
+    if effect_raw.len() > 0 {
+        let (k, added) = intern(mut seen.effects, effect_raw, b.effects.len())
+        if added { b.effects.push(effect_shown(effect_raw)) }
+        effect = k
+    }
+    let kind: u32 = 0
+    let kind_raw = column[info.kind.from..info.kind.to]
+    if kind_raw.len() > 0 {
+        let (k, added) = intern(mut seen.kinds, kind_raw, b.kinds.len())
+        if added { b.kinds.push(clean(kind_raw)) }
+        kind = k
+    }
+
+    b.variants.push(Variant {
+        pos,
+        len: letters.len(),
+        id,
+        rs,
+        rating: seen.ratings[sig.to_u64()],
+        stars: seen.stars[review.to_u64()],
+        at: start.to_u32(),
+        alt_len: alt_len.to_u32(),
+        genes,
+        conditions,
+        sig,
+        effect,
+        review: review.to_u16(),
+        kind: kind.to_u16(),
+    })
+    true
+}
+
+/// Reads a VCF file. Lines starting with "#" are header lines; LF and CRLF both end a line.
+/// Records must all be on one chromosome and in position order. Blank lines are allowed only at the end.
+pub fn parse_vcf(move text: Vec<u8>) -> genome.clinvar.Book fails { BadRecord } {
+    let book = Book {
+        variants: [],
+        file_date: "",
+        assembly: "",
+        chromosome: "",
+        letters: [],
+        gene_sets: Groups { ends: [0] },
+        condition_sets: Groups { ends: [0] },
+        sigs: ["No inherited-disease rating"],
+        reviews: [""],
+        effects: [""],
+        kinds: [""],
+    }
+    let seen = Seen {
+        gene_names: Map.new(),
+        gene_values: Map.new(),
+        condition_names: Map.new(),
+        condition_values: Map.new(),
+        sigs: Map.new(),
+        reviews: Map.new(),
+        effects: Map.new(),
+        kinds: Map.new(),
+        ratings: [.Other],
+        stars: [0],
+    }
+    let date_key = "##fileDate="
+    let assembly_key = "##reference="
+    let at: u64 = 0
+    let number_of_line: u64 = 0
+    let first_blank: u64 = 0
+    while at < text.len() {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        let line = text[start..end]
+        number_of_line += 1
+        if line.len() == 0 {
+            if first_blank == 0 { first_blank = number_of_line }
+        } else if first_blank != 0 {
+            fail BadRecord { line: first_blank }
+        } else if line[0] == '#' {
+            if std.bytes.starts_with(line, date_key) {
+                book.file_date = std.text.from_utf8_lossy(line[date_key.len()..line.len()])
+            } else if std.bytes.starts_with(line, assembly_key) {
+                book.assembly = std.text.from_utf8_lossy(line[assembly_key.len()..line.len()])
+            }
+        } else if !book.add(mut seen, line) {
+            fail BadRecord { line: number_of_line }
+        }
+    }
+    book
+}
+
+/// The REF letters of variant `i`.
+pub fn Book.reference(b: genome.clinvar.Book, i: u64) -> [u8] {
+    let v = b.variants[i]
+    let from = v.at.to_u64()
+    b.letters[from..from + v.len]
+}
+
+/// One side of a change, cut to 12 letters when longer.
+priv fn side(letters: [u8]) -> str {
+    let n = letters.len()
+    if n <= 12 { return std.text.from_utf8_lossy(letters) }
+    let head = std.text.from_utf8_lossy(letters[0..12])
+    "${head}... (${n} letters)"
+}
+
+/// "C > T", or "C (no change)" when ALT is missing.
+pub fn Book.change(b: genome.clinvar.Book, i: u64) -> str {
+    let v = b.variants[i]
+    let from = v.at.to_u64() + v.len
+    let before = side(b.reference(i))
+    if v.alt_len == 0 { return "${before} (no change)" }
+    let after = side(b.letters[from..from + v.alt_len.to_u64()])
+    "${before} > ${after}"
+}
+
+/// Gene symbols joined with ", ", or "".
+pub fn Book.genes(b: genome.clinvar.Book, i: u64) -> str {
+    b.gene_sets.joined(b.variants[i].genes, ", ")
+}
+
+/// Condition names joined with "; ", or "".
+pub fn Book.conditions(b: genome.clinvar.Book, i: u64) -> str {
+    b.condition_sets.joined(b.variants[i].conditions, "; ")
+}
+
+/// The whole CLNSIG, or "No inherited-disease rating".
+pub fn Book.rating_text(b: genome.clinvar.Book, i: u64) -> str {
+    b.sigs[b.variants[i].sig.to_u64()].clone()
+}
+
+/// The whole CLNREVSTAT, or "".
+pub fn Book.review_text(b: genome.clinvar.Book, i: u64) -> str {
+    b.reviews[b.variants[i].review.to_u64()].clone()
+}
+
+/// The molecular consequences joined with ", ", or "".
+pub fn Book.effect(b: genome.clinvar.Book, i: u64) -> str {
+    b.effects[b.variants[i].effect.to_u64()].clone()
+}
+
+/// The kind of variant (CLNVC), or "".
+pub fn Book.kind(b: genome.clinvar.Book, i: u64) -> str {
+    b.kinds[b.variants[i].kind.to_u64()].clone()
+}
+
+/// The index of the first variant at or after `pos`, or `variants.len()`.
+pub fn Book.first_from(b: genome.clinvar.Book, pos: u64) -> u64 {
+    let low: u64 = 0
+    let high = b.variants.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if b.variants[mid].pos < pos {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    low
+}
+
+/// Records whose rs number is `rs`. 0 never matches.
+priv fn Book.find_rs(b: genome.clinvar.Book, rs: u64, mut hits: Vec<u32>) {
+    if rs == 0 { return }
+    for i in 0..b.variants.len() {
+        if b.variants[i].rs == rs { hits.push(i.to_u32()) }
+    }
+}
+
+/// Records with Variation ID `n`, or whose REF letters cover position `n`.
+priv fn Book.find_number(b: genome.clinvar.Book, n: u64, mut hits: Vec<u32>) {
+    for i in 0..b.variants.len() {
+        let v = b.variants[i]
+        if v.id == n || (n >= v.pos && n - v.pos < v.len) { hits.push(i.to_u32()) }
+    }
+}
+
+/// Records with the gene `query`; if no gene is called that, records with a gene starting with it
+/// or a condition containing it. `query` is in lower case.
+priv fn Book.find_name(b: genome.clinvar.Book, query: str, mut hits: Vec<u32>) {
+    let exact = false
+    for k in 0..b.gene_sets.folded.len() {
+        if b.gene_sets.folded[k] == query { exact = true }
+    }
+    let genes = Vec.with_capacity<bool>(b.gene_sets.folded.len())
+    for k in 0..b.gene_sets.folded.len() {
+        let found = if exact {
+            b.gene_sets.folded[k] == query
+        } else {
+            b.gene_sets.folded[k].starts_with(query)
+        }
+        genes.push(found)
+    }
+    let conditions = Vec.with_capacity<bool>(b.condition_sets.folded.len())
+    for k in 0..b.condition_sets.folded.len() {
+        conditions.push(!exact && b.condition_sets.folded[k].contains(query))
+    }
+    let gene_hit = b.gene_sets.sets_with(genes)
+    let condition_hit = b.condition_sets.sets_with(conditions)
+    for i in 0..b.variants.len() {
+        let v = b.variants[i]
+        if gene_hit[v.genes.to_u64()] || condition_hit[v.conditions.to_u64()] {
+            hits.push(i.to_u32())
+        }
+    }
+}
+
+/// Clears `hits`, then fills it with the matching variants in file order. The query is an rs
+/// number ("rs123"), a Variation ID or position (digits and commas), or else a gene symbol or
+/// part of a condition name.
+pub fn Book.search(b: genome.clinvar.Book, query: str, mut hits: Vec<u32>) {
+    hits.clear()
+    let from: u64 = 0
+    let to = query.len()
+    while from < to && (query.byte(from) == ' ' || query.byte(from) == '\t') {
+        from += 1
+    }
+    while to > from && (query.byte(to - 1) == ' ' || query.byte(to - 1) == '\t') {
+        to -= 1
+    }
+    if from == to { return }
+    let text = query[from..to].clone()
+    let bytes = std.bytes.of_str(text)
+    let n = bytes.len()
+
+    let digits = Vec.with_capacity<u8>(n)
+    let numeric = true
+    for i in 0..n {
+        let c = bytes[i]
+        if c >= '0' && c <= '9' {
+            digits.push(c)
+        } else if c != ',' {
+            numeric = false
+        }
+    }
+    if numeric && digits.len() > 0 {
+        if number(digits) is .Some(value) { b.find_number(value, mut hits) }
+        return
+    }
+
+    if n > 2 && (bytes[0] | 32) == 'r' && (bytes[1] | 32) == 's' {
+        let rest = bytes[2..n]
+        let all_digits = true
+        for i in 0..rest.len() {
+            if rest[i] < '0' || rest[i] > '9' { all_digits = false }
+        }
+        if all_digits {
+            if number(rest) is .Some(value) { b.find_rs(value, mut hits) }
+            return
+        }
+    }
+
+    b.find_name(std.text.ascii_lower_str(text.replace("_", " ")), mut hits)
+}

@@ -1,0 +1,507 @@
+namespace genome.seq
+
+/// `n` letters in a fixed, uneven pattern, as uppercase ASCII.
+priv fn pattern(n: u64) -> Vec<u8> {
+    let alphabet = std.bytes.of_str("ACGTTGCAAGGCTTA")
+    let out = Vec.with_capacity<u8>(n)
+    for i in 0..n {
+        out.push(alphabet[(i * 7 + i / 15) % 15])
+    }
+    out
+}
+
+/// A FASTA text of `letters` with lines of `width` and the given line break.
+priv fn fasta(letters: Vec<u8>, width: u64, crlf: bool, lower: bool, final_break: bool) -> Vec<u8> {
+    let out = std.bytes.of_str(">test record ACGT NNN")
+    if crlf { out.push('\r') }
+    out.push('\n')
+    let n = letters.len()
+    for i in 0..n {
+        let b = letters[i]
+        out.push(if lower { b | 32 } else { b })
+        if (i + 1) % width == 0 || i + 1 == n {
+            if i + 1 < n || final_break {
+                if crlf { out.push('\r') }
+                out.push('\n')
+            }
+        }
+    }
+    out
+}
+
+/// G and C letters in `from..to`, counted one letter at a time.
+priv fn slow_gc(d: Dna, from: u64, to: u64) -> u64 {
+    let total: u64 = 0
+    for i in from..std.num.min(to, d.len) {
+        let c = d.code(i)
+        if c == 1 || c == 2 { total += 1 }
+    }
+    total
+}
+
+priv fn check_round_trip(letters: Vec<u8>, text: Vec<u8>) -> bool {
+    let d = try { parse_fasta(text)? } catch { BadLetter { .. } => return false }
+    let n = letters.len()
+    d.len == n && d.words.len() == (n + 31) / 32 && d.letters(0, n) == letters && unused_bits_zero(d)
+}
+
+priv fn unused_bits_zero(d: Dna) -> bool {
+    d.len % 32 == 0 || d.words[d.words.len() - 1] >> (2 * (d.len % 32)) == 0
+}
+
+test "round trip in every layout and at word and block edges" {
+    let lengths: [u64; 9] = [0, 1, 31, 32, 33, 255, 256, 257, 1000]
+    for n in lengths {
+        let letters = pattern(n)
+        assert check_round_trip(letters, fasta(letters, 70, false, false, true))
+        assert check_round_trip(letters, fasta(letters, 70, false, true, true))
+        assert check_round_trip(letters, fasta(letters, 60, true, false, true))
+        assert check_round_trip(letters, fasta(letters, 33, true, true, false))
+        assert check_round_trip(letters, fasta(letters, 70, false, false, false))
+        // No header, one line, and a blank trailing line.
+        assert check_round_trip(letters, letters.slice(0, n))
+        let blank = fasta(letters, 70, false, false, true)
+        blank.push('\n')
+        assert check_round_trip(letters, blank)
+    }
+}
+
+test "empty input and a header with no letters" {
+    assert parse_fasta([])?.len == 0
+    assert parse_fasta(std.bytes.of_str(">only a header"))?.len == 0
+    assert parse_fasta(std.bytes.of_str(">only a header\r\n\r\n"))?.len == 0
+}
+
+test "letter codes are A 0, C 1, G 2, T 3" {
+    let d = parse_fasta(std.bytes.of_str("ACGTacgt"))?
+    for i in 0..8u64 {
+        assert d.code(i).to_u64() == i % 4
+    }
+}
+
+priv fn bad(text: str) -> (u64, u8) {
+    try {
+        let _ = parse_fasta(std.bytes.of_str(text))?
+        (std.u64.MAX, 0u8)
+    } catch { BadLetter { at, byte } => (at, byte) }
+}
+
+test "a bad letter reports its offset and byte" {
+    assert bad("X") == (0, 'X')
+    assert bad("ACGTE") == (4, 'E')
+    assert bad(">h\nACGT\r\nACxT\n") == (11, 'x')
+    assert bad("ACGT ACGT") == (4, ' ')
+    assert bad(">a\nAC\n>b\nGT\n") == (6, '>')
+    assert bad("AC\rGT") == (2, '\r')
+    assert bad("ACGU") == (3, 'U')
+    // Bytes that differ from a letter only in a high bit.
+    assert bad("AC!") == (2, '!')
+    assert bad("ACé") == (2, 195)
+}
+
+priv fn next_random(mut state: u64) -> u64 {
+    state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    state >> 20
+}
+
+test "summary counts equal direct counts on random ranges" {
+    let len: u64 = 1000003
+    let d = synthetic(len, 42)
+    let s = Summary.build(d)
+    assert s.totals.len() == len / STEP + 1
+    let state: u64 = 12345
+    for _ in 0..1000u64 {
+        let a = next_random(mut state) % (len + 1)
+        let b = next_random(mut state) % (len + 1)
+        let from = std.num.min(a, b)
+        let to = std.num.max(a, b)
+        assert s.gc(d, from, to) == d.gc_direct(from, to)
+    }
+    for _ in 0..1000u64 {
+        let from = next_random(mut state) % len
+        let to = from + next_random(mut state) % 700
+        let want = slow_gc(d, from, to)
+        assert d.gc_direct(from, to) == want
+        assert s.gc(d, from, to) == want
+    }
+}
+
+test "edge ranges: ends on and around multiples of 32 and STEP, out of range, inverted" {
+    let lengths: [u64; 6] = [0, 1, 32, 256, 257, 1029]
+    for len in lengths {
+        let d = synthetic(len, 7)
+        let s = Summary.build(d)
+        let points: [u64; 22] = [
+            0, 1, 31, 32, 33, 63, 64, 65, 255, 256, 257, 511, 512, 513, 1023, 1024, 1025, 1028,
+            1029, 1030, 100000, std.u64.MAX,
+        ]
+        for from in points {
+            for to in points {
+                let want = slow_gc(d, from, to)
+                assert d.gc_direct(from, to) == want
+                assert s.gc(d, from, to) == want
+                let clamped_to = std.num.min(to, len)
+                let size = if from < clamped_to { clamped_to - from } else { 0u64 }
+                let got = d.letters(from, to)
+                assert got.len() == size
+                if size > 0 {
+                    assert got[0] == d.letters(0, len)[from]
+                }
+            }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn counts_without_allocating(d: Dna, s: Summary) -> u64 {
+    s.gc(d, 5, 9000) + d.gc_direct(5, 9000)
+}
+
+test "counting does not allocate" {
+    let d = synthetic(10000, 3)
+    let s = Summary.build(d)
+    assert counts_without_allocating(d, s) == 2 * slow_gc(d, 5, 9000)
+}
+
+test "synthetic repeats for a seed and differs between seeds" {
+    let a = synthetic(100001, 5)
+    let b = synthetic(100001, 5)
+    let c = synthetic(100001, 6)
+    assert a.len == 100001 && a.words.len() == 100001 / 32 + 1
+    assert a.words == b.words
+    assert a.words != c.words
+    assert unused_bits_zero(a)
+    assert synthetic(0, 5).len == 0 && synthetic(0, 5).words.len() == 0
+    assert synthetic(64, 5).words.len() == 2
+}
+
+test "synthetic G+C share drifts but stays near 0.3 to 0.7" {
+    let len: u64 = 20000000
+    let window: u64 = 65536
+    for seed in 1..=3u64 {
+        let d = synthetic(len, seed)
+        let low: u64 = window
+        let high: u64 = 0
+        for k in 0..len / window {
+            let gc = d.gc_direct(k * window, (k + 1) * window)
+            low = std.num.min(low, gc)
+            high = std.num.max(high, gc)
+        }
+        assert low * 100 >= window * 28 && high * 100 <= window * 72
+        assert (high - low) * 100 >= window * 10
+        // All four letters occur.
+        let head = d.letters(0, 1000)
+        assert head.contains('A') && head.contains('C') && head.contains('G') && head.contains('T')
+    }
+}
+
+/// The stretches of `d` as a list, for comparing.
+priv fn stretches(d: Dna) -> Vec<Unknown> {
+    d.unknown.slice(0, d.unknown.len())
+}
+
+priv fn stretch(from: u64, to: u64, before: u64) -> Unknown {
+    Unknown { from, to, before }
+}
+
+priv fn parsed(text: str) -> Dna fails { BadLetter } {
+    parse_fasta(std.bytes.of_str(text))?
+}
+
+test "N at the start, at the end, everywhere and single" {
+    let head = parsed("NNNACGT")?
+    assert head.len == 7 && stretches(head) == [stretch(0, 3, 0)]
+    assert head.letters(0, 7) == std.bytes.of_str("NNNACGT")
+    let tail = parsed("ACGTNNN\n")?
+    assert tail.len == 7 && stretches(tail) == [stretch(4, 7, 0)]
+    assert tail.letters(0, 7) == std.bytes.of_str("ACGTNNN")
+    let all = parsed("NNNNN")?
+    assert all.len == 5 && stretches(all) == [stretch(0, 5, 0)] && all.rare == 0
+    assert all.words == [0u64] && all.gc_direct(0, 5) == 0 && all.unknown_in(0, 5) == 5
+    let one = parsed("N")?
+    assert one.len == 1 && stretches(one) == [stretch(0, 1, 0)]
+    let singles = parsed("ANCNGNT")?
+    assert stretches(singles) == [stretch(1, 2, 0), stretch(3, 4, 1), stretch(5, 6, 2)]
+    assert singles.gc_direct(0, 7) == 2
+    assert parsed("ACGT")?.unknown.len() == 0
+}
+
+test "stretches join across LF and CRLF line breaks and across codes" {
+    for text in [">h\nACNN\nNNGT\n", ">h\r\nACNN\r\nNNGT\r\n", ">h\nACnn\n\nrYGT"] {
+        let d = parsed(text)?
+        assert d.len == 8 && stretches(d) == [stretch(2, 6, 0)]
+        assert d.letters(0, 8) == std.bytes.of_str("ACNNNNGT")
+    }
+}
+
+test "lower case and rare codes are unknown, and rare codes are counted" {
+    for code in std.bytes.of_str("RYSWKMBDHVryswkmbdhv") {
+        let text = std.bytes.of_str("GG")
+        text.push(code)
+        text.push('C')
+        let d = parse_fasta(text)?
+        assert d.len == 4 && d.rare == 1 && stretches(d) == [stretch(2, 3, 0)]
+        assert d.gc_direct(0, 4) == 3
+        assert d.letters(0, 4) == std.bytes.of_str("GGNC")
+    }
+    let d = parsed("acgtnNRyacgtn")?
+    assert d.rare == 2 && stretches(d) == [stretch(4, 8, 0), stretch(12, 13, 4)]
+    assert d.letters(0, 13) == std.bytes.of_str("ACGTNNNNACGTN")
+}
+
+test "unknown letters fill whole words" {
+    let letters: Vec<u8> = Vec.filled(100, 'N')
+    letters.push('G')
+    let d = parse_fasta(letters)?
+    assert d.len == 101 && d.words.len() == 4 && unused_bits_zero(d)
+    assert stretches(d) == [stretch(0, 100, 0)]
+    assert d.letters(0, 101) == letters
+    assert d.letters(99, 101) == std.bytes.of_str("NG")
+}
+
+test "refused bytes keep their exact offset" {
+    assert bad("NN1") == (2, '1')
+    assert bad("NN-") == (2, '-')
+    assert bad("N*") == (1, '*')
+    assert bad("ACNU") == (3, 'U')
+    assert bad("ACNu") == (3, 'u')
+    assert bad("RYe") == (2, 'e')
+    assert bad("NN NN") == (2, ' ')
+    assert bad("NN\rNN") == (2, '\r')
+    assert bad("NN\r") == (2, '\r')
+    assert bad(">h\nNN\n>b\nNN\n") == (6, '>')
+    assert bad(">h\r\nNNNN\r\nNNQ") == (12, 'Q')
+    assert bad("N.") == (1, '.')
+    assert bad("N\t") == (1, '\t')
+}
+
+/// Random letters in runs: long known runs, and unknown runs from single letters upwards.
+priv fn speckled(n: u64, seed: u64) -> Vec<u8> {
+    let known = std.bytes.of_str("ACGTacgt")
+    let codes = std.bytes.of_str("NNNNnnRyswKMbdhv")
+    let out = Vec.with_capacity<u8>(n)
+    let state = seed
+    while out.len() < n {
+        let size = 1 + next_random(mut state) % 90
+        for _ in 0..size {
+            if out.len() < n { out.push(known[next_random(mut state) % 8]) }
+        }
+        let pick = next_random(mut state) % 4
+        let gap = if pick == 0 { 1u64 } else if pick == 3 { 200 + next_random(mut state) % 400 } else { 1 + next_random(mut state) % 40 }
+        for _ in 0..gap {
+            if out.len() < n { out.push(codes[next_random(mut state) % 16]) }
+        }
+    }
+    out
+}
+
+priv fn is_known(b: u8) -> bool {
+    let lower = b | 32
+    lower == 'a' || lower == 'c' || lower == 'g' || lower == 't'
+}
+
+/// Unknown and G+C letters in `from..to` of `letters`, counted one byte at a time.
+priv fn slow_counts(letters: Vec<u8>, from: u64, to: u64) -> (u64, u64) {
+    let unknown: u64 = 0
+    let gc: u64 = 0
+    for i in from..std.num.min(to, letters.len()) {
+        let lower = letters[i] | 32
+        if !is_known(lower) { unknown += 1 }
+        if lower == 'c' || lower == 'g' { gc += 1 }
+    }
+    (unknown, gc)
+}
+
+test "unknown and G+C counts equal a letter by letter count on random ranges" {
+    let len: u64 = 30011
+    let letters = speckled(len, 99)
+    let d = parse_fasta(fasta(letters, 60, true, false, true))?
+    let s = Summary.build(d)
+    assert d.len == len && unused_bits_zero(d)
+    // The stretches are many, and include single letters and both kinds of boundary.
+    assert d.unknown.len() > 100
+    let singles: u64 = 0
+    let over_word: u64 = 0
+    let over_block: u64 = 0
+    let total: u64 = 0
+    let end: u64 = 0
+    for k in 0..d.unknown.len() {
+        let u = d.unknown[k]
+        assert u.from < u.to && u.before == total && (k == 0 || u.from > end)
+        total += u.to - u.from
+        end = u.to
+        if u.to - u.from == 1 { singles += 1 }
+        if u.from / 32 != (u.to - 1) / 32 { over_word += 1 }
+        if u.from / STEP != (u.to - 1) / STEP { over_block += 1 }
+    }
+    assert singles > 0 && over_word > 0 && over_block > 0
+    let rare: u64 = 0
+    for i in 0..len {
+        assert d.is_unknown(i) == !is_known(letters[i])
+        if !is_known(letters[i]) && (letters[i] | 32) != 'n' { rare += 1 }
+    }
+    assert d.rare == rare
+    let state: u64 = 2024
+    for round in 0..1000u64 {
+        let a = next_random(mut state) % (len + 1)
+        let b = if round % 2 == 0 {
+            next_random(mut state) % (len + 1)
+        } else {
+            std.num.min(a + next_random(mut state) % 70, len)
+        }
+        let from = std.num.min(a, b)
+        let to = std.num.max(a, b)
+        let (unknown, gc) = slow_counts(letters, from, to)
+        assert d.unknown_in(from, to) == unknown
+        assert d.gc_direct(from, to) == gc
+        assert s.gc(d, from, to) == gc
+        let got = d.letters(from, to)
+        assert got.len() == to - from
+        for i in 0..got.len() {
+            let want = letters[from + i]
+            assert got[i] == (if is_known(want) { want & 223 } else { 'N' })
+        }
+    }
+}
+
+test "unknown_in and is_unknown on empty, reversed and out of range inputs" {
+    let d = parsed("NNACGTNN")?
+    assert d.unknown_in(0, 0) == 0 && d.unknown_in(1, 1) == 0 && d.unknown_in(8, 8) == 0
+    assert d.unknown_in(7, 1) == 0 && d.unknown_in(std.u64.MAX, 0) == 0
+    assert d.unknown_in(0, 100) == 4 && d.unknown_in(0, std.u64.MAX) == 4
+    assert d.unknown_in(7, 100) == 1 && d.unknown_in(8, 100) == 0
+    assert d.unknown_in(std.u64.MAX, std.u64.MAX) == 0
+    assert d.is_unknown(0) && d.is_unknown(7) && !d.is_unknown(2) && !d.is_unknown(5)
+    assert !d.is_unknown(8) && !d.is_unknown(std.u64.MAX)
+    let none = parsed("")?
+    assert none.unknown_in(0, std.u64.MAX) == 0 && !none.is_unknown(0)
+    assert none.letters(0, 10).len() == 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn unknown_without_allocating(d: Dna) -> u64 {
+    let total: u64 = 0
+    for i in 0..2000u64 {
+        total += d.unknown_in(i * 5, i * 5 + 300)
+    }
+    total
+}
+
+test "unknown_in never allocates" {
+    let d = parse_fasta(speckled(20000, 4))?
+    assert d.unknown.len() > 50
+    let want: u64 = 0
+    for i in 0..2000u64 {
+        want += d.unknown_in(i * 5, i * 5 + 300)
+    }
+    let before = std.perf.heap_allocs()
+    let got = unknown_without_allocating(d)
+    let after = std.perf.heap_allocs()
+    assert after == before
+    assert got == want && got > 0
+}
+
+test "the E. coli K-12 file" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read("data/NC_000913.3.fasta")?
+        let d = parse_fasta(text)?
+        assert d.len == 4641652
+        let s = Summary.build(d)
+        assert d.gc_direct(0, d.len) == 2357528
+        assert s.gc(d, 0, d.len) == 2357528
+        assert d.letters(0, 10) == std.bytes.of_str("AGCTTTTCAT")
+        let start: u64 = 0
+        while text[start] != '\n' {
+            start += 1
+        }
+        let plain = Vec.with_capacity<u8>(d.len)
+        for i in start..text.len() {
+            let b = text[i]
+            if b != '\n' && b != '\r' { plain.push(b) }
+        }
+        assert d.letters(0, d.len) == plain
+    }
+}
+
+test "reading eight at a time agrees with a letter by letter reading on random texts" {
+    let kinds = std.bytes.of_str("ACGTacgtACGTACGTNnRyK")
+    let state: u64 = 11
+    for _ in 0..3000u64 {
+        let size = next_random(mut state) % 200
+        // The larger `plain` is, the longer the runs of ordinary letters.
+        let plain = 1 + next_random(mut state) % 40
+        let text: Vec<u8> = []
+        let want: Vec<u8> = []
+        for _ in 0..size {
+            let any = next_random(mut state) % plain == 0
+            let pick = next_random(mut state) % (if any { 23u64 } else { 8u64 })
+            if pick == 21 {
+                text.push('\n')
+            } else if pick == 22 {
+                text.push('\r')
+                text.push('\n')
+            } else {
+                let b = kinds[pick]
+                text.push(b)
+                want.push(if is_known(b) { b & 223 } else { 'N' })
+            }
+        }
+        let d = parse_fasta(text)?
+        assert d.len == want.len() && d.letters(0, d.len) == want
+        assert d.words.len() == (d.len + 31) / 32 && unused_bits_zero(d)
+    }
+}
+
+/// 24 ordinary letters in both cases.
+priv fn ordinary_run() -> Vec<u8> {
+    std.bytes.of_str("ACGTacgtTGCAtgcaGATCgatc")
+}
+
+test "a bad letter inside an ordinary run reports its exact offset and byte" {
+    for at in 0..24u64 {
+        let text = ordinary_run()
+        text[at] = 'X'
+        let found = try {
+            let _ = parse_fasta(text)?
+            (std.u64.MAX, 0u8)
+        } catch { BadLetter { at, byte } => (at, byte) }
+        assert found == (at, 'X')
+    }
+}
+
+/// The letters `text` reads as and its rare count, or where and what it is refused for.
+priv fn outcome(text: Vec<u8>) -> (Vec<u8>, u64, u64, u8) {
+    try {
+        let d = parse_fasta(text)?
+        (d.letters(0, d.len), d.rare, std.u64.MAX, 0u8)
+    } catch { BadLetter { at, byte } => ([], 0u64, at, byte) }
+}
+
+test "every byte value is treated the same inside a run as in a short text" {
+    for value in 0..256u64 {
+        let byte = value.to_u8()
+        // Too short to be read eight at a time.
+        let short: Vec<u8> = ['A', byte, 'C']
+        let (letters, rare, bad_at, bad_byte) = outcome(short)
+        // Each place within a group of eight.
+        for at in 8..16u64 {
+            let run = ordinary_run()
+            let text: Vec<u8> = []
+            let want: Vec<u8> = []
+            for i in 0..run.len() {
+                if i == at {
+                    text.push(byte)
+                    if letters.len() == 3 { want.push(letters[1]) }
+                }
+                text.push(run[i])
+                want.push(run[i] & 223)
+            }
+            let (got, got_rare, got_at, got_byte) = outcome(text)
+            if bad_at == std.u64.MAX {
+                assert got_at == std.u64.MAX && got == want && got_rare == rare
+            } else {
+                assert got_at == at && got_byte == bad_byte
+            }
+        }
+    }
+}

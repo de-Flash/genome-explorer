@@ -1,0 +1,21 @@
+namespace genome.panel
+
+test "dates are written out" {
+    assert long_date("2026-12-28") == "28 December 2026"
+    assert long_date("2027-01-05") == "5 January 2027"
+    assert long_date("2026-13-28") == "2026-13-28"
+    assert long_date("") == ""
+    assert long_date("soon") == "soon"
+}
+
+test "the count line says what was found" {
+    assert count_note("  ", 0).starts_with("Search for a gene")
+    assert count_note("zzz", 0) == "No mutations match \"zzz\""
+    assert count_note(" APP ", 1) == "1 mutation matches \"APP\""
+    assert count_note("app", 1640) == "1,640 mutations match \"app\""
+}
+
+test "a short list does not scroll" {
+    assert scroll_limit(3, 300.0) == 0.0
+    assert scroll_limit(100, 300.0) == 100.0 * ROW_H - 300.0
+}

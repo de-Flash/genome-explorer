@@ -1,0 +1,91 @@
+namespace genome.marks
+
+const LEN: u64 = 1_000_000
+
+test "a mutation covers exactly the columns that show its letters" {
+    let width: u64 = 200
+    for per_px in [0.0417f64, 0.3, 0.99, 1.0, 1.7, 12.0, 333.3] {
+        for start in [0.0f64, 1000.0, 1000.37, 1234.999] {
+            let c = genome.view.Camera { start, per_px }
+            for first in [1000u64, 1003, 1010, 1234, 1500] {
+                for size in [1u64, 2, 7, 400] {
+                    let (from, to) = columns(c, first, first + size)
+                    for x in 0..width {
+                        let (a, b) = c.column(x, LEN)
+                        let shown = a < first + size && first < b
+                        let inside = from <= x.to_i64() && x.to_i64() < to
+                        assert shown == inside
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "bars grow with the number of mutations and stay inside the image" {
+    assert bar_rows(0) == 0
+    assert bar_rows(1) == 12
+    let last: u64 = 0
+    for n in 1..5000u64 {
+        let rows = bar_rows(n)
+        assert rows >= last && rows <= TALLEST
+        last = rows
+    }
+    assert last == TALLEST
+}
+
+fn rgb_at(rgba: Vec<u8>, width: u64, x: u64, up: u64) -> u32 {
+    let at = ((ROWS - 1 - up) * width + x) * 4
+    (rgba[at].to_u32() << 16) | (rgba[at + 1].to_u32() << 8) | rgba[at + 2].to_u32()
+}
+
+/// Paints four columns of 10 letters and returns the image.
+fn image(rows: Vec<str>, hit: Vec<bool>, filter: bool, longest: u64, start: f64) -> Vec<u8> fails { genome.clinvar.BadRecord } {
+    let text = ""
+    for r in rows {
+        let c = r.split(" ")
+        text.push("21\t${c[0]}\t1\t${c[1]}\tG\t.\t.\tCLNSIG=${c[2]}\n")
+    }
+    let b = genome.clinvar.parse_vcf(std.bytes.of_str(text))?
+    let rgba: Vec<u8> = Vec.filled(4 * ROWS * 4, 0)
+    let tally: Vec<u32> = []
+    paint(b, hit, filter, longest, genome.view.Camera { start, per_px: 10.0 }, 4, mut tally, mut rgba.items.slice_mut(0, 4 * ROWS * 4))
+    rgba
+}
+
+test "a bar stands in the column of its letter" {
+    let px = image(["11 A Pathogenic", "20 A Pathogenic", "21 A Benign"], [false, false, false], false, 1, 0.0)?
+    assert rgb_at(px, 4, 0, 0) == EMPTY
+    assert rgb_at(px, 4, 1, 0) == rating_rgb(.Harmful)
+    assert rgb_at(px, 4, 1, bar_rows(2) - 1) == rating_rgb(.Harmful)
+    assert rgb_at(px, 4, 1, bar_rows(2)) == EMPTY
+    assert rgb_at(px, 4, 2, 0) == rating_rgb(.Harmless)
+    assert rgb_at(px, 4, 3, 0) == EMPTY
+}
+
+test "one harmful mutation still shows among many harmless ones" {
+    let rows: Vec<str> = []
+    let hit: Vec<bool> = []
+    for _ in 0..500u64 {
+        rows.push("5 A Benign")
+        hit.push(false)
+    }
+    rows.push("5 A Pathogenic")
+    hit.push(false)
+    let px = image(rows, hit, false, 1, 0.0)?
+    assert rgb_at(px, 4, 0, 0) == rating_rgb(.Harmful)
+    assert rgb_at(px, 4, 0, 1) == rating_rgb(.Harmless)
+}
+
+test "a long mutation that began left of the window is painted" {
+    let px = image(["1 AAAAAAAAAAAAAAAAAAAAAAAAA Pathogenic"], [false], false, 25, 15.0)?
+    assert rgb_at(px, 4, 0, 0) == rating_rgb(.Harmful)
+    assert rgb_at(px, 4, 1, 0) == EMPTY
+}
+
+test "a search dims what it did not find" {
+    let px = image(["5 A Pathogenic", "6 A Benign", "15 A Benign"], [true, false, false], true, 1, 0.0)?
+    assert rgb_at(px, 4, 0, 0) == rating_rgb(.Harmful)
+    assert rgb_at(px, 4, 0, bar_rows(1)) == DIMMED
+    assert rgb_at(px, 4, 1, 0) == DIMMED
+}
